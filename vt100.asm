@@ -182,11 +182,10 @@ KEY_NO_SCROLL                   = $6a ; NO SCROLL
 KEY_SETUP                       = $7b ; SET-UP
 
 
-; ROM starts with interrupt vectors at address i*8 for i=0..8.
-; The interrupt controller presents an RST instruction on the data
-; bus at interrupt time. That instruction is executed. RST disables
-; interrupts, pushdes PC on stack and jumps to the address encoded
-; in the RST instruction.
+; The eight RST vectors are at $0000 through $0038, eight bytes apart.
+; On interrupt acknowledge, the 8080 disables interrupts and executes
+; the RST opcode supplied by the interrupt controller. RST pushes the
+; return address and jumps to the selected vector.
 
 ; Power-up
 rst0:
@@ -245,12 +244,14 @@ rst6:
         ei
         ret
 
-; Vertical frequency, receiver and receiver interrupt
+; Vertical frequency, receiver and keyboard interrupt.
+; This shares the RST 6 path; it does not call the keyboard handler here.
 rst7:
         jmp     rst6
 
 reset_handler:
-        mvi     e,$01
+        mvi     e,$01            ; On reset, run the basic confidence test.
+; E holds the requested tests; D accumulates failure bits.
 power_up_and_test_in_e:
         di
         mvi     a,NVR_LATCH_STANDBY | 1
@@ -263,12 +264,12 @@ power_up_and_test_in_e:
         mov     h,a
 
 .checksum_for_one_rom:
-        inr     a               ; Keyboard LED Error Codes, Table 5-1.
+        inr     a               ; Show the ROM number (1..4) on the LEDs.
         mov     b,a
         out     OUT_KEYBOARD_UART_DATA_INPUT
         mvi     c,$08           ; Loop over 256 * 8 bytes = 2048 bytes (1 ROM)
 .loop:
-        rlc
+        rlc                     ; Seed with the ROM number; rotate and XOR each byte.
         xra     m
         inr     l
         jnz     .loop           ; inner loop 256 iterations
@@ -277,11 +278,11 @@ power_up_and_test_in_e:
         jnz     .loop           ; outer loop 8 iterations
         ora     a
 .checksum_error:
-        jnz     .checksum_error ; Seek help.
+        jnz     .checksum_error ; Spin with the failing ROM number displayed.
         mov     a,b
         cpi     $04             ; There are 4 ROMs
         jnz     .checksum_for_one_rom
-        inr     a
+        inr     a               ; Show test code 5 while checking RAM.
         out     OUT_KEYBOARD_UART_DATA_INPUT
         mvi     c,$aa
         mvi     b,$2c
@@ -289,7 +290,9 @@ power_up_and_test_in_e:
         ani     FLAG_BUFFER_ADVANCED_VIDEO_L
         jnz     reset_no_avo    ; Jump if AVO is not installed
         mvi     b,$40           ; AVO is installed.
-reset_no_avo:
+; Clear $2000 up to (but not including) B * 256, then check for zero
+; and test the $AA pattern. Repeat with $55 on the second pass.
+reset_no_avo:                   ; Also entered with B=$40 when AVO is installed.
         mov     h,b
         dcx     h
 L0076:
@@ -307,7 +310,7 @@ L0080:
         ani     $0f
         mov     a,h
         jnz     L00A1
-        cpi     $30
+        cpi     $30             ; Attribute RAM ($3000+) has only four data bits.
         jc      L00A1
 
 L0090:
@@ -322,7 +325,7 @@ L0090:
         jnc     L00A8
 
 L00A1:
-        mvi     d,$01
+        mvi     d,$01           ; Record RAM failure; faults in base RAM stop the test.
         cpi     $2c
 
 L00A5:
@@ -347,7 +350,7 @@ L00A8:
         pop     d
         jz      L00CB
         mov     a,d
-        ori     $02
+        ori     $02             ; SET-UP values could not be recovered from NVR.
         mov     d,a
 
 L00CB:
@@ -373,7 +376,7 @@ L00CB:
         ora     a
         jm      L00F5
         mov     a,d
-        ori     $04
+        ori     $04             ; No end-of-scan code received from the keyboard.
         mov     d,a
 
 L00F5:
@@ -607,7 +610,9 @@ L0245:
         call    L0F7E
         jmp     L0812
 
-; This is part of the confidence test.
+; Reinitialize the display after the confidence test. Show the result
+; bits as an error code; bit 7 selects reverse field for a failure in
+; repeat mode and is masked off before rendering the code.
 L0251:
         di
         lxi     sp,top_of_stack
@@ -661,7 +666,7 @@ initialize_variables0:
         mvi     b,$00
         call    memset
         cma
-        sta     L2104           ; TODO: Store into cursor save area (?).
+        sta     L2104           ; Default saved AVO character attribute ($FF).
         lxi     h,line0ptr
         shld    L2052
         lxi     h,screen_22d0_user_lines_begin
@@ -740,7 +745,7 @@ initialize_variables1:
         sta     blink_curs_is_visible   ; blink_curs_is_visible := $ff
         mvi     h,$80
         mov     l,h
-        shld    silo_rx_wr
+        shld    silo_rx_wr      ; Initialize both SILO pointers to $80 (empty).
         ret
 
 write_pusart_registers:
@@ -852,15 +857,15 @@ main_loop:
         sta     keyboard_is_locked
         jmp     main_loop
 
-; handler for PUSART RX interrupt
-; There is no check of UART status before reading the data.
+; PUSART RX interrupt. Read the data register before checking status,
+; and check receive errors only for non-NUL input while online.
 receiver_enter:
         ; Save program state.
         push    psw
         push    b
         push    h
-        in      IN_PUSART_DATA  ; Read UART receieve data buffer.
-        ani     $7f             ; 7 bits is enough.
+        in      IN_PUSART_DATA
+        ani     $7f             ; Strip bit 7 before interpreting the byte.
         jz      receiver_return ; Return if RX data is ASCII NUL (Null).
         mov     c,a
         lda     online_flags
@@ -870,15 +875,14 @@ receiver_enter:
         ani     PUSART_STATUS_ERROR
         jz      receiver_without_error
 
-        ; We end up here if there was a UART receive error indication. In
-        ; that case, force the received character to ASCII SUB
-        ; (Substitute). The UART will also be reset.
+        ; Replace parity, overrun or framing errors with ASCII SUB.
+        ; Clear the error flags without issuing an internal reset.
         mvi     c,ASCII_SUB
         mvi     a,PUSART_COMMAND_INIT
         ori     PUSART_COMMAND_ER     ; error reset
         out     OUT_PUSART_COMMAND    ; outputs "RTS | RxEN | DTR | TxEN | ER"
 
-receiver_without_error:
+receiver_without_error:         ; Also entered with SUB after error handling.
         mov     a,c
         cpi     ASCII_DEL
         jz      L0437           ; Jump if RX data is ASCII DEL (Delete)
@@ -893,22 +897,26 @@ receiver_without_error:
         cpi     CHAR_XOFF
         jz      receiver_got_xoff
 
-; UART SILO RX enqueue.
+; The SILO is a 64-byte ring at $2080..$20BF. The pointers hold the
+; low bytes of addresses in page $20. Equal pointers mean empty, so
+; at most 63 bytes are readable.
 receiver_flowdone:
-        lxi     h,silo_rx_wr    ; Get SILO RX write pointer.
-        mov     c,m             ; index in c
-        mov     b,h             ; bc = 20xy
-        stax    b               ; Install in SILO, (bc) := a
-        mov     a,c             ; a := index
-        inr     a               ; a++
-        ani     $bf
+        lxi     h,silo_rx_wr
+        mov     c,m             ; Old write pointer.
+        mov     b,h             ; BC is the destination in page $20.
+        stax    b
+        mov     a,c
+        inr     a
+        ani     $bf             ; Wrap $C0 to $80.
         mov     m,a
         mov     b,a
-        lda     silo_rx_rd      ; Get SILO RX read pointer
-        sub     b
+        lda     silo_rx_rd
+        sub     b               ; Read pointer minus new write pointer.
         jnz     L0427
 
-        ; Error path for RX SW buffer overflow.
+        ; Advancing would make the full ring look empty. Restore the
+        ; write pointer (discarding the new byte) and replace the second
+        ; unread byte with SUB, then request XOFF.
         mov     m,c
         mov     a,b
         inr     a
@@ -917,8 +925,9 @@ receiver_flowdone:
         mvi     m,ASCII_SUB
         jmp     L0431
 
-; There is logic around here which sends XOFF if RX buffer contains
-; more than 32 characters and then again if more than 112.
+; Normalize the pointer difference modulo 64. For a nonempty ring this
+; is 64 minus the queued byte count. Request XOFF at exactly 32 queued
+; bytes; the overflow path above also requests XOFF.
 L0427:
         jp      L042C
         adi     $40
@@ -941,8 +950,8 @@ receiver_return:
         pop     psw
         ret
 
-; If we received XON or XOFF and the feature is enabled, then
-; update the XON/XOFF state variable.
+; When automatic flow control is enabled, consume host XON/XOFF here
+; instead of queuing them. They gate ordinary output, not urgent output.
 receiver_got_xon:
         mvi     a,$fe           ; Clear bit 0, which is the only one defined.
         ana     m
@@ -1091,6 +1100,8 @@ vfreq_handler:
         lxi     h,poll_scroll_pend0
         ora     m
         jz      .maybe_sound_the_bell
+        ; Consume the signed request and splice a blank backing line
+        ; into the DMA chain at the edge that is entering the display.
         mvi     a,$01
         sta     poll_scroll_pend1
         ora     m
@@ -1107,6 +1118,8 @@ vfreq_handler:
         call    L122F
         sta     L207A
 .smooth_scroll:
+        ; BCD $01/$99 advances the DC012 offset by +1/-1 modulo ten.
+        ; Program the low and high portions of the same scan-line offset.
         lxi     b,smooth_scroll_term_b
         ldax    b               ; Get scroll index.
         lxi     h,smooth_scroll_term_a
@@ -1126,6 +1139,8 @@ vfreq_handler:
         mov     a,d
         ora     a
         jnz     .maybe_sound_the_bell
+        ; Back at zero after ten steps. Stage the final list links for
+        ; the next vertical interrupt.
         sta     poll_scroll_pend1
         ldax    b
         ora     a
@@ -1205,7 +1220,7 @@ receive_character_processor:
         ora     m
         rnz                     ; Return if local or in setup.
         call    silo_getc
-        rz                      ; Return if the SILO had nothing for us.
+        rz                      ; Return if the SILO is empty or paused.
 L0593:
         ; If the machine is in setup or if the graphics processor is on,
         ; then jump into the parser without considering control characters.
@@ -1285,43 +1300,18 @@ display_character:
         push    b
         mov     c,a
 
-        ; A possible MYSTERY corner of the VT100 implementation follows.
-        ;
-        ; The program now parses the "charset_state" to determine which
-        ; character set (G0 or G1) which is currently invoked. A character
-        ; set is invoked with the control codes "SI" (G0) and "SO" (G1). "G0"
-        ; and "G1" are labels for machine character sets. G0 and G1 each gets
-        ; machine character set designated with the "SCS" sequence.
-        ;
-        ; In addition to the above, a character set (label G0, G1, G2, G3)
-        ; can be temporarily invoked for a single character. This is called
-        ; "single shift" and is documented as SS2 and SS3 on the VT101 and
-        ; VT102. The VT100 does NOT document SS2 and SS3. Anyhow, there is
-        ; code below which indicates that something similar to SS2 and SS3 is
-        ; attempted also in the VT100, but it looks incomplete and potential
-        ; broken. Consider for example what happens if the SS2 command is
-        ; issued multiple times by an application. Then charset_state can
-        ; have any value and indirection via charset_for_g0 will pick up a
-        ; random value, etc. In particular, the SS2 and SS3 as implemented
-        ; here does not match the VT101 and VT102 documentation.
-
-        ;  charset_state  invoked character set  single character shift
-        ; --------------------------------------------------------------
-        ;  0              G0                     none
-        ;  1              G1                     none
-        ;  2              G0                     G2 or G3
-        ;  3              G1                     G2 or G3
-        ; --------------------------------------------------------------
+        ; SI and SO select the G0 and G1 slots designated by SCS.
+        ; ESC N and ESC O both add 2 to that index, and displaying a
+        ; character subtracts 2 once. This is not standard SS2/SS3:
+        ; the two commands are identical and repeated shifts stack.
 
         lxi     h,charset_state
         mov     d,m             ; Load charset_state
         inx     h               ; h: &charset_for_g0
         mov     a,d             ; a: charset_state
 
-        ; charset_for_g0 is at $20FD, so l will overflow when charset_state
-        ; is 3 or more. 3 is a valid state and it may be greater if multiple
-        ; SS2 or SS3 have been commanded. The consequence is that hl may now
-        ; be anywhere in the range 2000..20ff.
+        ; Only L is updated. Index 2 reads $20FF; index 3 wraps to
+        ; $2000 instead of $2100. Larger indices can read other RAM.
         add     l               ; a := charset_state + &charset_for_g0(7:0)
         mov     l,a             ; l := charset_state + &charset_for_g0(7:0)
         mov     a,d             ; a := charset_state
@@ -1421,6 +1411,7 @@ display_character:
         pop     psw
         ret
 
+; Dequeue a byte in A (NZ), or return A=0 (Z) if paused or empty.
 silo_getc:
         lda     silo_getc_disable
         ora     a
@@ -1429,7 +1420,7 @@ silo_getc:
         mov     a,m             ; Load write pointer.
         inx     h               ; h := silo_rx_rd
         sub     m
-        jnz     .data_available ; If rd = wr then return.
+        jnz     .data_available
 .ret0:
         xra     a
         ret
@@ -1440,8 +1431,8 @@ silo_getc:
         lxi     h,silo_rx_rd
         mov     a,m             ; Load read pointer
         inr     a               ; Increment read pointer.
-        ani     $bf             ; Massage it.
-        ori     $80
+        ani     $bf             ; Wrap $C0 to $80.
+        ori     $80             ; Ensure the pointer stays in $80..$BF.
         mov     m,a             ; Store read pointer.
         dcx     h               ; h := silo_rx_wr
         sub     m               ; a := rd - wr
@@ -1451,7 +1442,8 @@ silo_getc:
         cpi     $30
         jnz     .ret
 
-        ; (rd - wr) = $30
+        ; The normalized gap is $30: 16 bytes remain after this read.
+        ; Release the SILO's XOFF request; another source can keep it set.
         lxi     b,$0100 | CHAR_XON
         call    L0F7E
 .ret:
@@ -1725,6 +1717,7 @@ process_keyboard_item:
 .bell_pended:
         pop     psw
 
+; Mark the last byte of a keyboard sequence (also used for single keys).
 uart_putc_urgent:
         ori     $80
         call    uart_putc
@@ -1799,6 +1792,8 @@ keyboard_auto_repeat_ignore:
         db      KEY_RETURN
 keyboard_auto_repeat_ignore_sizeof = $ - keyboard_auto_repeat_ignore
 
+; DECTST (CSI 2 ; Ps y): Ps is a bitmask, with bits 0..3 selecting
+; basic tests, serial data loopback, modem-signal loopback, and repeat.
 cs_invoke_confidence_test:
         lda     cs_parameter_array
         sui     $02
@@ -1821,19 +1816,19 @@ L0875:
         mvi     a,$02
         ana     e
         cnz     data_loopback_test
-        mvi     a,$08
+        mvi     a,$08           ; Record serial data loopback failure on carry.
         cc      L08A7
         mvi     a,$04
         ana     e
         cnz     L1F62
-        mvi     a,$10
+        mvi     a,$10           ; Record modem-signal loopback failure on carry.
         cc      L08A7
         mov     a,d
         ora     a
         jnz     L08A0
         mvi     a,$08
         ana     e
-        jnz     L086F
+        jnz     L086F           ; Repeat only while all selected tests pass.
 
 L08A0:
         mov     a,d
@@ -1846,7 +1841,7 @@ L08A7:
         mvi     a,$08
         ana     e
         rz
-        mvi     a,$80
+        mvi     a,$80           ; Mark a failure that stopped repetition.
         ora     d
         mov     d,a
         ret
@@ -1880,7 +1875,7 @@ process_control_character:
         mvi     a,CHARGEN_CHECKERBOARD  ; The checkerboard character.
         jmp     display_character
 
-; MYSTERY: Who enters here?
+; Standalone RET after an unconditional jump; no direct entry identified.
         ret
 
 ; Look up handler for cc 5..15 in a table and jump to it.
@@ -2029,10 +2024,10 @@ cc_lf:
         call    wait_for_the_current_scroll_to_end
         mvi     a,$ff
         sta     clear_line_pending
-        inr     m                       ; cursposy++
+        inr     m                       ; HL still points to pending scroll: +1.
         call    L0FE6
 
-        ; Wait for someone to set clear_line_pending := $00.
+        ; Vertical refresh clears the spare line before we use it.
 .wait_for_clear_line:
         lda     clear_line_pending
         ora     a
@@ -2408,10 +2403,10 @@ esc_reverse_index:
         call    wait_for_the_current_scroll_to_end
         mvi     a,$ff
         sta     clear_line_pending
-        dcr     m                       ; cursposy--
+        dcr     m                       ; HL still points to pending scroll: -1.
         call    L0FEB
 
-        ; Wait for someone to set clear_line_pending := $00.
+        ; Vertical refresh clears the spare line before we use it.
 .wait_for_clear_line:
         lda     clear_line_pending
         ora     a
@@ -2509,8 +2504,7 @@ designate_a_character_set_as_g0:
         stax    d               ; Store to charset_for_g0 (or +1)
         ret
 
-; SS2: Selects G2 (default) character set for one character.
-; SS3: Selects G3 (default) character set for one character.
+; ESC N (SS2) and ESC O (SS3) share the same index adjustment.
 esc_single_shift_2:
 esc_single_shift_3:
         lxi     h,charset_state
@@ -2803,7 +2797,7 @@ put_csi:
         inx     h
         ret
 
-; MYSTERY: Who enters here?
+; Unreferenced alternate entry that would take the tab parameter in D.
         mov     b,d
 cs_tabulation_clear:
         mov     a,b
@@ -2919,21 +2913,25 @@ L0E3E:
         ora     m
         mov     b,a
         rnz
-; Send urgent (XON/XOFF) character.
+; Send a pending XON/XOFF when the PUSART can accept a byte. This path
+; does not honor the host's XOFF; the regular output path checks it.
 L0E47:
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_XMIT_FLAG_H
-        rz                      ; If TX buffer is not empty then return.
+        rz                      ; Return if the PUSART cannot accept a byte.
         lxi     h,transmitter_urgent_char1
         mov     a,m
         ora     a
-        mvi     m,$00           ; Clear the urgent character variable.
+        mvi     m,$00           ; Clear the pending flag, not the last request.
         dcx     h
         rz
         mov     a,m
         out     OUT_PUSART_DATA
         ret
 
+; Poll for transmit work. Online, try urgent flow control first; then
+; require TxRDY and no host XOFF for ordinary output. Local/SET-UP output
+; goes back through the parser without waiting for the PUSART.
 handle_some_uart:
         di
         call    L0E3E           ; Put at most one character.
@@ -2948,6 +2946,8 @@ handle_some_uart:
         ora     a
         rnz                     ; Return if not allowed to send on UART TX.
 
+; Continue an in-progress reply or multibyte key before selecting a
+; new request. Otherwise, the lowest set bit of future_tx wins.
 L0E6D:
         lxi     h,something_has_higher_prio_than_future_tx
         mov     a,m
@@ -2985,6 +2985,7 @@ jumptable_for_callback:
         dw      respond_with_the_answerback
         dw      callback_for_future_tx_bit5
 
+; Remove the head of the nine-byte keyboard FIFO by shifting its tail.
 callback_for_future_tx_bit5:
         lxi     h,tx_fifo
         mov     b,m
@@ -3016,7 +3017,7 @@ L0EC1:
         jnz     L0ECF
         mov     a,c
         cpi     $05
-        jnc     L0ED2
+        jnc     L0ED2           ; Online: release the lock below five queued bytes.
         xra     a
 L0ECF:
         sta     keyboard_is_locked
@@ -3025,7 +3026,7 @@ L0ED2:
         ani     $80
         ral
         cmc
-        rar
+        rar                     ; Keep this callback active if bit 7 was clear.
         sta     something_has_higher_prio_than_future_tx
         lxi     h,callback_for_future_tx_bit5
         shld    this_has_higher_prio_than_future_tx
@@ -3041,6 +3042,8 @@ uart_put_char:
         out     OUT_PUSART_DATA
         ret
 
+; Send the first byte now and resume at the next byte on subsequent
+; polls. Bit 7 on the final byte releases the continuation slot.
 uart_put_string:
         lxi     h,.uart_put_handler
         shld    this_has_higher_prio_than_future_tx
@@ -3063,8 +3066,9 @@ uart_put_string:
         sta     something_has_higher_prio_than_future_tx        ; Store 0.
         jmp     uart_put_char
 
-; Parameter is in a: sometimes it is ASCII_ESC, sometimes it has bit 7 set.
-; TODO: What does bit 7 in a mean?
+; A is a seven-bit character with bit 7 set at the end of a key's
+; sequence. Unmarked prefixes hold TX priority until the final byte.
+; Marked XON/XOFF bypass the FIFO when automatic flow control is on.
 uart_putc:
         push    h
         push    d
@@ -3104,7 +3108,7 @@ uart_putc:
         ora     a
         jnz     L0F5B
         mvi     a,$05
-        cmp     e
+        cmp     e               ; Online: lock from seven queued bytes (old count > 5).
         mvi     a,$00
         rar
 L0F5B:
@@ -3134,8 +3138,12 @@ prepare_urgent_char:
         call    L0F7E
         jmp     L0F5E
 
-; b:  0, 1 or 2
-; c:  UART RX byte (sometimes called with explicit XON and XOFF)
+; Update the terminal's outgoing flow-control state (online, automatic
+; XON/XOFF only). C is XON or XOFF. B is the source mask: $01 for SILO
+; pressure, $02 for keyboard flow control, or $00 for startup XON.
+; XOFF sets a source bit; XON clears one and is queued only when all
+; sources have released their stops. Repeated requests are suppressed
+; here unless the requested flow-control byte has changed.
 L0F7E:
         lda     switchpack2
         ani     SWITCHPACK2_AUTO_XON_XOFF
@@ -3151,7 +3159,7 @@ L0F7E:
         mov     a,b             ; a: 0, 1 or 2
         jz      .is_xoff        ; If c = XOFF then jump.
 
-        ; c is not XOFF
+        ; Release this source and keep SILO reads paused if bit 1 remains.
         cma                     ; Invert a.
         ana     m               ; a := L21BF AND a.
         mov     m,a             ; L21BF := a
@@ -3176,8 +3184,7 @@ L0F7E:
 
 L0FAA:
         lxi     h,incremented_in_vfreq
-        add     m
-        ; While incremented_in_vfreq is not 0.
+        add     m               ; A is the delay in vertical interrupts (modulo 256).
 .loop:
         cmp     m
         rz
@@ -3190,7 +3197,8 @@ L0FAA:
         pop     h
         jmp     .loop
 
-; Can be called from vfreq_handler.
+; Mark the spare backing line as normal width and scrollable, then
+; blank its characters and reset their attributes before linking it.
 L0FBE:
         lhld    screen_buffer_a_ptr
         mov     a,h
@@ -3198,7 +3206,8 @@ L0FBE:
         mov     h,a
         shld    screen_buffer_a_ptr
 
-; Clear one line?
+; Clear one line at the address encoded in HL. L0FCB instead takes the
+; number of character cells from A (used by SET-UP).
 L0FC8:
         lda     number_of_columns
 L0FCB:
@@ -3224,6 +3233,10 @@ L0FCB:
         sta     clear_line_pending     ; Store $00.
         ret
 
+; Rotate the logical-to-physical map up (L0FE6) or down (L0FEB).
+; The spare line enters at one margin, and the displaced line becomes
+; the next spare. Only that region and latofs[24] change; then invalidate
+; the cached cursor row so the cursor is redrawn in the new backing line.
 L0FE6:
         mvi     b,$ff
         jmp     L0FED
@@ -3266,6 +3279,8 @@ redraw_cursor2:
         sta     cursposy_prev
         jmp     redraw_cursor
 
+; Jump scroll: prepare the replacement line and rotate the map without
+; stepping the hardware offset. L102D is the downward counterpart.
 L101A:
         call    probably_wait_for_a_scroll
         lda     scroll_region_bottom
@@ -3295,7 +3310,8 @@ L103E:
         cpi     23
         rnz
 
-; Called as first thing in vfreq_handler.
+; Commit the two staged DMA links at the start of vertical refresh.
+; A full-height jump scroll can also commit them directly.
 L104E:
         lxi     h,L207A
         mov     a,m
@@ -3347,9 +3363,9 @@ memset:
 
         mvi     c,$00
 
-; c:  $01: Call something_with_uart_and_keyboard.
-; c:  $80: Tail-call probably_wait_for_a_scroll.
-; Loop while poll_scroll_pend0 and poll_scroll_pend1 are both non-zero.
+; Wait while a smooth scroll is queued OR active. Bit 0 of C allows
+; UART/keyboard service while waiting; bit 7 also waits out a pending
+; link commit. With bit 7 clear, HL returns pointing at poll_scroll_pend0.
 wait_for_the_current_scroll_to_end:
 .loop:
         lxi     h,poll_scroll_pend0
@@ -3408,7 +3424,7 @@ L10AD:
         dcx     b
         mov     a,b
         ora     c
-        jnz     .loop           ; Loop if de /= 0.
+        jnz     .loop           ; Loop while BC (remaining cells) is nonzero.
 
         lda     fill_loop_code
         sta     cursor_code
@@ -3446,7 +3462,7 @@ L10FD:
         call    add_a_to_hl
         mvi     m,$7f
         dcr     c
-        mvi     a,$03           ; TODO: should be 9???
+        mvi     a,$03           ; Restore the standard fill-line link to $2003.
         sta     screen_ram_50hz
         ; Same as initdata_for_screen
         lxi     h,($d0<<8)|LINE_ATTR_SCROLL|LINE_ATTR_NORMAL|LINE_ADDR_2000|2
@@ -3518,6 +3534,8 @@ L117E:
         jp      .clear_loop
         ret
 
+; Wait for a safe window to edit display links: no final commit
+; pending, and either idle or mid-scroll without an imminent wrap.
 probably_wait_for_a_scroll:
         di
         lda     L207A
@@ -3561,6 +3579,8 @@ get_lines_and_columns:
         mvi     b,13            ; 132 columns and no AVO installed: 14 lines
         ret
 
+; Stage the final link changes for a scroll. A identifies the line
+; before the edit; a negative A selects the head link (line0ptr).
 L11CE:
         ora     a
         jp      L11E8
@@ -3627,7 +3647,8 @@ L1228:
         ei
         ret
 
-; This can be called by vreq_handler.
+; Clear the spare line and prepare its insertion after the display
+; line selected by A. A negative value selects the head link.
 L122F:
         push    psw
         call    L0FBE
@@ -3681,6 +3702,8 @@ L1271:
         ei
         ret
 
+; Follow the DMA chain from line0ptr to zero-based line A.
+; Return the encoded address in HL; L1290 reads that line's next link.
 L127F:
         inr     a
         mov     b,a
@@ -3748,7 +3771,7 @@ install_new_line_attribute:
         rar                     ; 9-bit rotate right through carry
         cmp     m
         jnc     redraw_cursor2  ; Jump if cursposx <= cursposx_max/2
-        lxi     h,cursor_code   ; TODO: Why?
+        lxi     h,cursor_code   ; Redirect old-cursor restoration away from the shortened line.
         shld    screen_ram_cursor_pos
         jmp     redraw_cursor2  ; Return address already popped.
 
@@ -4284,7 +4307,7 @@ cs_set_top_and_bottom_margins:
         rc                      ; Return if bottom is too large.
         mov     a,d
         cmp     e
-        rnc                     ; Return if bottom < top.
+        rnc                     ; Return if bottom <= top.
 
         lxi     h,scroll_region_top
         mov     m,d             ; Store to scroll_region_top.
@@ -4571,7 +4594,7 @@ parse_csi_wait_for_final_character:
         mov     b,a
         cpi     ';'
         rz                      ; If ';' then return.
-        ani     $c0             ; TODO: why is bit 7 checked?
+        ani     $c0             ; In seven-bit input, bit 6 distinguishes final bytes.
         mov     a,b
         jz      .not_final      ; Jump if Parameter or Intermediate Character.
 
@@ -4582,17 +4605,19 @@ parse_csi_wait_for_final_character:
 .not_final:
         lxi     h,esc_intermediate_character
         add     m
-        jnc     .flush          ; TODO: What does this mean?
+        jnc     .flush          ; Keep the sum unless it overflows.
         mvi     a,$ff
 
-; Ignore everything until final character.
+; A nonzero intermediate accumulator causes final dispatch to reject
+; the sequence. Keep scanning until a final byte resynchronizes CSI.
 .flush:
         mov     m,a
         lxi     h,parse_csi_wait_for_final_character
         shld    parser_state
         ret
 
-; "Saving SET-UP Features"
+; Save uses one write/read-back pass. Recall is read-only and retries
+; the entire image up to ten times before falling back to defaults.
 save_setup_features:
         mvi     d,$00
         mvi     b,$01
@@ -4604,6 +4629,9 @@ recall_setup_features:
         mvi     b,$0a
         mvi     d,$01
 
+; NVR words 0..49 mirror the SET-UP RAM block: 22 answerback bytes,
+; 17 tab bytes and 11 feature/baud bytes. Word 50 is the checksum.
+; Seed it with 1, then rotate left and XOR each byte read back.
 L1762:
         push    b
         push    d
@@ -4643,7 +4671,7 @@ L1771:
         jmp     L1771
 
 L179E:
-        cmp     m
+        cmp     m               ; On the final word, compare to the running checksum.
         pop     b
         mvi     c,$00
         jz      L17AC
@@ -4655,7 +4683,7 @@ L17AC:
         ora     a
         push    psw
         mvi     c,$40
-        mvi     a,$63
+        mvi     a,$63           ; Leave the NVR address register at decimal 99.
         call    nvr_set_address
         ; same as initdata_for_screen
         lxi     h,($d0<<8)|LINE_ATTR_SCROLL|LINE_ATTR_NORMAL|LINE_ADDR_2000|2
@@ -4663,6 +4691,7 @@ L17AC:
         pop     psw
         ret
 
+; Temporarily replace the DMA list with the "Wait" line and a blank loop.
 L17BE:
         lxi     d,text_wait
         mvi     b,$07
@@ -4699,7 +4728,7 @@ text_wait:
 init_data_for_setup_area:
         db      $00             ; 80 column mode
         db      $08             ; intensity
-        db      $6e             ; PUSART mode: DTR | RxEN | SBRK | RTS | IR
+        db      $6e             ; PUSART mode: async x16, 8 data bits, no parity, 1 stop bit
         db      ONLINE_FLAGS_LOCAL
         db      SWITCHPACK1_SCROLL|SWITCHPACK1_AUTO_REPEAT|SWITCHPACK1_CURSOR
         db      SWITCHPACK2_KEYCLICK|SWITCHPACK2_AUTO_XON_XOFF
@@ -4830,12 +4859,15 @@ L189D:
         sta     cursposx
         jmp     redraw_cursor
 
+; Select the current decimal NVR word, read its 14 bits, and return
+; the decoded value in nvr_read_decoded.
 nvr_something_read:
         mvi     c,FLAG_BUFFER_NVR_CLOCK_H
         call    nvr_set_address_for_setup_checksum
         call    L18C1
         jmp     nvr_something_end
 
+; Erase the addressed word, shift in the replacement byte, then write.
 nvr_something1:
         mvi     c,FLAG_BUFFER_NVR_CLOCK_H
         call    nvr_set_address_for_setup_checksum
@@ -4927,7 +4959,8 @@ L18C1:
 
 nvr_set_address_for_setup_checksum:
         lda     setup_checksum_for_nvr
-; Translate from setup variable offset to NVR decade address.
+; Encode the decimal address as two ten-bit groups (units then tens).
+; Each group has exactly one zero, at the position of its digit.
 nvr_set_address:
         mvi     b,$ff
 .loop0:
@@ -5070,6 +5103,9 @@ nvr_do_the_write:
         out     OUT_NVR_LATCH
         ret
 
+; SET-UP reuses the keyboard-to-parser path. The digit keys dispatch
+; firmware actions; CR and HT move the cursor, and shifted letters
+; handle save, recall, and answerback editing.
 parse_setup:
         cpi     $20             ; ASCII SP
         mvi     c,$43
@@ -5084,7 +5120,7 @@ parse_setup:
         jnc     setup_otherkey  ; Jump if ':' or greater.
         sui     '0'
         rm                      ; Return if less than '0'.
-        add     a               ; a is in the range 0..20
+        add     a               ; Byte offset 0..18 into the ten-entry table.
         lxi     h,table_for_setup
         call    add_a_to_hl
         call    hl_dereference_pointer
@@ -5092,6 +5128,7 @@ parse_setup:
         lxi     d,rbaud_index16
         pchl
 
+; The keyboard path only posts the toggle; the main loop performs it.
 handle_key_setup:
         sta     setup_pend
         jmp     L0812
@@ -5102,7 +5139,9 @@ setup_begin:
         sta     is_in_setup
         jz      L1A61
 
-; Swap state machines.
+; Wait for scrolling, switch the parser to SET-UP, and drop pending
+; output. The two zero-word stores also clear keyboard lock and the
+; transmit continuation flag.
 L1A2B:
         mvi     c,$80
         call    wait_for_the_current_scroll_to_end
@@ -5126,6 +5165,8 @@ L1A45:
         call    setup_print_banner
         jmp     redraw_cursor
 
+; Restore the normal parser, cursor column, and display chain.
+; Also release any stale receive pause or host XOFF state.
 L1A61:
         lhld    setup_backup_of_parser_state
         shld    parser_state
@@ -5280,6 +5321,9 @@ setup_func_8:
         call    configure_the_pusart
         jmp     L1CD3
 
+; Page gates for the digit handlers. setup_can_toggle is 1 on page A
+; (tabs and columns) and 0 on page B (features and baud rates).
+; On the wrong page, discard the handler's return address.
 setup_cont_if_cant_toggle:
         lda     setup_can_toggle
         ora     a
@@ -5334,7 +5378,8 @@ setup_check_a:
         pop     h
         ret
 
-; MYSTERY: Who enters here?
+; No direct entry identified. This fragment conditionally folds a
+; lowercase ASCII value to uppercase after subtracting B and carry.
         sbb     b
         cpi     'a'
         rm
@@ -5485,7 +5530,7 @@ finalize_setup_prints:
         shld    line0ptr
         ret
 
-; be: NUL terminated string
+; bc: NUL terminated string
 ; hl: screen buffer (destination)
 ; a:  character attributes
 ; return: screen buffer address point to position after the string.
@@ -5516,7 +5561,7 @@ setup_install_normal_eol:
         mvi     b,LINE_ATTR_NORMAL | LINE_ADDR_2000
 
 ; This routine terminates successive display lines. It installs,
-; for each line, bthe DC012 DMA terminator and two address bytes.
+; for each line, the DC012 DMA terminator and two address bytes.
 ; Line attributes of next line are provided by the user.
 ;
 ; b:  line attribute
@@ -5572,6 +5617,8 @@ L1CCD:
         call    setup_get_screenbuf_a
         jmp     L0FC8
 
+; Build the SET-UP B feature line: four bits per numbered group,
+; plus a fifth group when the STP option is present, then TX/RX rates.
 L1CD3:
         call    L1CCD
         call    setup_get_screenbuf_b
@@ -5667,7 +5714,7 @@ tbaud_text:
 rbaud_text:
         db      '   R SPEED '
 
-; a:  hpos?
+; a:  baud-rate index in the high nibble
 ; de: baud_text ("T SPEED" or "R SPEED")
 ; hl: destination string buffer
 print_baud:
@@ -5833,6 +5880,8 @@ L1E94:
         sta     cursor_attribute_base
         jmp     L036B
 
+; The first character chooses the delimiter. It is not part of the
+; transmitted text. Stop at that delimiter or after 20 data bytes.
 parse_answerback1:
         call    display_character_or_diamond
         lxi     h,answerback_message
@@ -5911,7 +5960,9 @@ L1F0F:
         pop     h
         ret
 
-; e: test to run. See EK-VT100-TM-003, Section A-42.
+; External serial data loopback: at each of 16 matched baud settings,
+; send each walking-one pattern from $01 through $40 and compare it
+; with the byte returned through the RX SILO. Carry reports failure.
 data_loopback_test:
         push    d
         xra     a
@@ -5925,7 +5976,7 @@ L1F18:
 L1F20:
         mov     a,c
         out     OUT_PUSART_DATA
-        lxi     h,$c000
+        lxi     h,$c000          ; Allow $4000 receive polls before timing out.
 .loop_getc:
         push    b
         push    h
@@ -5942,8 +5993,7 @@ L1F36:
         out     OUT_PUSART_COMMAND
         lda     baud_rage_tenerator
         out     OUT_BAUD_RATE_GENERATOR
-        ; TODO: What does $05 mean here? Enables keyboard LED 2 and LED 4?
-        mvi     a,ONLINE_FLAGS_LOCAL | $05
+        mvi     a,ONLINE_FLAGS_LOCAL | $05 ; Go local; low bits are keyboard LED bits.
         sta     online_flags
         xra     a
         stc
@@ -5962,12 +6012,14 @@ do_next_baud:
         mov     a,b
         adi     $11
         mov     b,a
-        cpi     $10             ; Compare for "tbaud=75 and rbaud=50".
-        jnz     L1F18           ; Jump if not "tbaud=75 and rbaud=50".
+        cpi     $10             ; $FF + $11 wraps to $10: all 16 rates tested.
+        jnz     L1F18
         xra     a
         pop     d
         ret
 
+; External modem loopback: drive output patterns 7 down to 1 and
+; require the returned input pattern to match. Carry reports failure.
 L1F62:
         push    d
         mvi     d,$07
@@ -5985,6 +6037,8 @@ L1F65:
         pop     d
         ret
 
+; A bits 0..2 drive RTS, the speed-select latch, and DTR, respectively.
+; This is shared by the modem test and the ordinary online/local path.
 L1F7B:
         mov     b,a
         ani     $02
@@ -5997,13 +6051,13 @@ L1F7B:
         out     OUT_NVR_LATCH
         mvi     c,PUSART_COMMAND_RxEN | PUSART_COMMAND_TxEN
         mov     a,b
-        ani     $01             ; The result is probably always $01,
-        jz      .norts          ; so this jump is never taken.
+        ani     $01
+        jz      .norts
         mvi     c,PUSART_COMMAND_RTS | PUSART_COMMAND_RxEN | PUSART_COMMAND_TxEN
 .norts:
         mov     a,b
-        ani     $04                     ; From ONLINE_FLAGS_LOCAL.
-        jz      .local                  ; DTR is off when VT100 is off-line.
+        ani     $04
+        jz      .local
         mov     a,c
         ori     PUSART_COMMAND_DTR
         mov     c,a
@@ -6012,6 +6066,8 @@ L1F7B:
         out     OUT_PUSART_COMMAND
         ret
 
+; Decode the modem loopback result in A. Return $FF if the paired
+; CTS/CD inputs disagree, or if inverted RI does not match DSR.
 test_involving_modem_signals:
         in      IN_MODEM_BUFFER
         mov     b,a
@@ -6038,7 +6094,7 @@ L1FBD:
         cma                             ; Produce the one's complement.
         ani     PUSART_STATUS_DSR>>2
         xra     b                       ; a := a XOR MODEM_BUFFER_nRI
-        ani     MODEM_BUFFER_nRI        ; a := nRI & ((not DSR) ^ nRI)
+        ani     MODEM_BUFFER_nRI        ; Keep only the nRI/DSR comparison bit.
         mvi     a,$ff
         rnz                             ; Return if nRI = DSR.
         mov     a,b
@@ -6083,15 +6139,15 @@ top_of_stack                    = $204E
 variables_begin                 = $204E
 screen_buffer_a_ptr             = $204E
 number_of_columns               = $2050
-poll_scroll_pend0               = $2051
+poll_scroll_pend0               = $2051 ; Queued direction: +1 up, -1 down, 0 idle.
 L2052                           = $2052
 L2054                           = $2054
-L2056                           = $2056
-L2058                           = $2058
-smooth_scroll_term_a            = $205A
-smooth_scroll_term_b            = $205B
+L2056                           = $2056 ; Encoded spare-line link for the pending commit.
+L2058                           = $2058 ; Address of the first link to patch.
+smooth_scroll_term_a            = $205A ; Current DC012 scan-line offset.
+smooth_scroll_term_b            = $205B ; BCD step: $01 up, $99 down.
 tx_fifo                         = $205C ; The transmit buffer is 9 bytes long.
-poll_scroll_pend1               = $2065
+poll_scroll_pend1               = $2065 ; Vertical refresh is stepping a smooth scroll.
 some_key_state                  = $2067
 keys_flag                       = $2068
 keys_flag_prev                  = $2069
@@ -6100,11 +6156,11 @@ another_key_buffer              = $206E ; 4 byte array
 keyboard_auto_repeat_count      = $2072
 keyboard_rx_free                = $2073
 L2074                           = $2074
-L2075                           = $2075
+L2075                           = $2075 ; Address of the second link to patch.
 L2077                           = $2077
 bell_indicator                  = $2078
 vt105_graphics_option           = $2079
-L207A                           = $207A
+L207A                           = $207A ; Final DMA link update pending.
 is_in_setup                     = $207B
 dc011_freq_command              = $207C
 esc_intermediate_character      = $207D
@@ -6128,8 +6184,8 @@ character_attribute_base        = $20FB ; BASE_ATTRIBUTE_MASK or $00
 charset_state                   = $20FC
 charset_for_g0                  = $20FD ; Map soft character set g{0,1} to
 charset_for_g1                  = $20FE ; a machine set.
-charset_for_something0          = $20FF ; TODO: What is this?
-charset_for_something1          = $2100
+charset_for_something0          = $20FF ; Extra charset slot reached by index 2.
+charset_for_something1          = $2100 ; Initialized with it; index 3 wraps to $2000.
 origin_mode_is_relative         = $2101
 
 ; This is the save area.
@@ -6148,7 +6204,7 @@ setup_backup_of_parser_state    = $2111
 ;   line or which line is being used at a given position on the
 ;   screen."
 ;
-; latofs bit 7 indictes that line is double width.
+; latofs bit 7 indicates that line is double width.
 latofs                          = $2113 ; 24+1 entries
 blink_attr_counter              = $212C ;  8-bit, updated every vertical blank.
 blink_curs_counter              = $212D ; 16-bit
@@ -6165,7 +6221,7 @@ state_for_keyboard_scan         = $2148 ; $40
 L2149                           = $2149
 cs_parameter_index              = $214B ; 16 entries
 screen_ram_beginning_of_line    = $214E ; Address of the line of the cursor.
-some_key_code                   = $2150 ; TODO: Keyboard repeat?
+some_key_code                   = $2150 ; Last processed key, used for held-key tracking and repeat.
 state_for_direct_cursor_address = $2151
 line_for_direct_cursor_address  = $2152
 ; For line of cursor, taking double width and 80/132 column mode into account.
@@ -6186,7 +6242,7 @@ this_has_higher_prio_than_future_tx             = $2174
 terminal_parameters_request_type                = $2176
 setup_pend                      = $2177
 application_keypad_mode         = $2178
-L2179                           = $2179
+L2179                           = $2179 ; Encoded second link for the pending commit.
 ; SET-UP area
 SIZEOF_ANSWERBACK_MESSAGE       = 22
 SIZEOF_TABS                     = 17
@@ -6203,8 +6259,8 @@ switchpack4                     = $21A9
 switchpack5                     = $21AA
 tbaud_index16                   = $21AB ; Transmit BAUD rate
 rbaud_index16                   = $21AC ; Receive BAUD rate
-setup_parity                    = $21AD ; Parity
-setup_checksum_for_nvr          = $21AE ; Checksum for NVR
+setup_parity                    = $21AD ; Rolling checksum and final NVR word.
+setup_checksum_for_nvr          = $21AE ; Current NVR word index (0..50).
 nvr_read_decoded                = $21AF
 parse_answerback_state          = $21B4
 question_for_lh                 = $21B8
@@ -6214,10 +6270,10 @@ cursposx_prev                   = $21BB
 cursor_key_mode                 = $21BC
 device_status_malfunction       = $21BD
 setup_can_toggle                = $21BE
-L21BF                           = $21BF
-transmitter_urgent_char0        = $21C0
-transmitter_urgent_char1        = $21C1
-received_xoff                   = $21c2
+L21BF                           = $21BF ; Outgoing XOFF sources: SILO (bit 0), keyboard (bit 1).
+transmitter_urgent_char0        = $21C0 ; Last requested urgent byte, retained after TX.
+transmitter_urgent_char1        = $21C1 ; Nonzero when the urgent byte is pending.
+received_xoff                   = $21c2 ; Host XOFF gates regular PUSART output.
 clear_line_pending              = $21C3
 silo_getc_disable               = $21C4 ; Makes silo_getc return early.
 setup_saved_line0ptr            = $21C5
