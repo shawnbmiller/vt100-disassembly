@@ -10,23 +10,21 @@ identical to the original ROM. See `Makefile` for an example.
 
 == Status
 
-* The annotation is incomplete.
+The annotations cover the main firmware paths:
 
-* In OK shape:
-  - Parsing of received UART characters
-  - Processing of control characters, control sequences and escape
-  sequences
-  - Keyboard input processing
+* UART receive SILO, transmit FIFO and scheduling, and automatic XON/XOFF
+* Keyboard input and parsing of control characters, control sequences,
+  and escape sequences
+* Video line storage and jump and smooth scrolling
+* SET-UP A/B, answerback editing, and NVR save and recall
+* Power-up and host-invoked confidence tests, including the serial and
+  modem-signal loopbacks
 
-* Needs more attention:
-  - UART RX/TX routines (SILO) and flow control
-  - Video scrolling
-  - SET-UP mode
-  - Machine self-tests
+Some isolated instruction fragments have no identified entry point.
+The source marks those limits rather than assigning them a purpose that
+the disassembly does not establish.
 
-* Pull requests are welcome.
-
-* Have fun. :-)
+Pull requests are welcome.
 
 == Resources
 
