@@ -20,9 +20,9 @@ The annotations cover the main firmware paths:
 * Power-up and host-invoked confidence tests, including the serial and
   modem-signal loopbacks
 
+Symbol names describe roles established by the disassembly. The RAM
+word at `$2149` is initialized to `$07FF`, but its purpose is not known.
 Some isolated instruction fragments have no identified entry point.
-The source marks those limits rather than assigning them a purpose that
-the disassembly does not establish.
 
 Pull requests are welcome.
 

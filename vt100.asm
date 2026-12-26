@@ -64,7 +64,7 @@ CHARSET_SPECIAL                 = $88
 CHARSET_ALT                     = $00
 CHARSET_ALT_SPECIAL             = $80
 
-FUTURE_TX_BIT5                          = $20
+FUTURE_TX_KEYBOARD_FIFO                  = $20
 FUTURE_TX_ANSWERBACK                    = $10
 FUTURE_TX_PLEASE_REPORT_ACTIVE_POSITION = $08
 FUTURE_TX_IDENTIFY_TERMINAL             = $04
@@ -288,72 +288,72 @@ power_up_and_test_in_e:
         mvi     b,$2c
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_ADVANCED_VIDEO_L
-        jnz     reset_no_avo    ; Jump if AVO is not installed
+        jnz     test_ram_pattern    ; Jump if AVO is not installed
         mvi     b,$40           ; AVO is installed.
 ; Clear $2000 up to (but not including) B * 256, then check for zero
 ; and test the $AA pattern. Repeat with $55 on the second pass.
-reset_no_avo:                   ; Also entered with B=$40 when AVO is installed.
+test_ram_pattern:               ; B=$40 when AVO is installed.
         mov     h,b
         dcx     h
-L0076:
+clear_ram_test_byte:
         mvi     m,$00
         dcx     h
         mov     a,h
         cpi     $1f
-        jnz     L0076
+        jnz     clear_ram_test_byte
         inx     h
 
-L0080:
+verify_ram_zero:
         mov     a,m
         ora     a
-        jz      L0090
+        jz      verify_ram_test_pattern
         ani     $0f
         mov     a,h
-        jnz     L00A1
+        jnz     record_ram_failure
         cpi     $30             ; Attribute RAM ($3000+) has only four data bits.
-        jc      L00A1
+        jc      record_ram_failure
 
-L0090:
+verify_ram_test_pattern:
         mov     m,c
         mov     a,m
         xra     c
-        jz      L00A8
+        jz      advance_ram_test_address
         ani     $0f
         mov     a,h
-        jnz     L00A1
+        jnz     record_ram_failure
         cpi     $30
-        jnc     L00A8
+        jnc     advance_ram_test_address
 
-L00A1:
+record_ram_failure:
         mvi     d,$01           ; Record RAM failure; faults in base RAM stop the test.
         cpi     $2c
 
-L00A5:
-        jc      L00A5
+halt_on_base_ram_failure:
+        jc      halt_on_base_ram_failure
 
-L00A8:
+advance_ram_test_address:
         xra     a
         inx     h
         ora     l
-        jnz     L0080
+        jnz     verify_ram_zero
         ora     h
         cmp     b
-        jnz     L0080
+        jnz     verify_ram_zero
         mov     a,c
         rlc
         mov     c,a
-        jc      reset_no_avo
+        jc      test_ram_pattern
         push    d
         call    initialize_variables0
         call    initialize_variables1
         call    recall_setup_features
         pop     d
-        jz      L00CB
+        jz      test_keyboard_scan
         mov     a,d
         ori     $02             ; SET-UP values could not be recovered from NVR.
         mov     d,a
 
-L00CB:
+test_keyboard_scan:
         mvi     a,NVR_LATCH_nSPDS | NVR_LATCH_STANDBY | 1
         sta     nvr_latch_for_standby
         out     OUT_NVR_LATCH
@@ -374,16 +374,16 @@ L00CB:
         out     OUT_KEYBOARD_UART_DATA_INPUT
         lda     keys_flag
         ora     a
-        jm      L00F5
+        jm      reinitialize_after_basic_tests
         mov     a,d
         ori     $04             ; No end-of-scan code received from the keyboard.
         mov     d,a
 
-L00F5:
+reinitialize_after_basic_tests:
         push    d
-        call    L03A2
+        call    initialize_display_and_serial
         pop     d
-        jmp     L0875
+        jmp     run_selected_loopback_tests
 
 keyboard_handler:
         push    psw
@@ -415,7 +415,7 @@ keyboard_handler:
         cpi     KEYS_FLAG_OVERFLOW
         jp      .ret
         inr     m
-        lxi     h,new_key_buffer
+        lxi     h,keyboard_scan_key_buffer
         call    add_a_to_hl
         mov     m,b
 .ret:
@@ -455,7 +455,7 @@ handle_special_key_in_vt52_keypad_numeric_mode:
         call    uart_putc
 handle_keypad_ascii:
         mov     a,c
-        jmp     uart_putc_urgent
+        jmp     uart_enqueue_key_final_byte
 
 handle_special_key_in_vt52_keypad_application_mode:
         mvi     a,ASCII_ESC
@@ -468,7 +468,7 @@ handle_special_key_put_a_translate_p_to_0:
         call    uart_putc
         mov     a,c
         adi     'p' - '0'       ; translate 0.. -> p..
-        jmp     uart_putc_urgent
+        jmp     uart_enqueue_key_final_byte
 
 handle_special_key_in_ansi:
         lda     application_keypad_mode
@@ -518,13 +518,13 @@ handle_special_key_in_ansi_keypad_application_mode:
 ; state for 0.2333 seconds +- 10 percent. If either SHIFT key is
 ; down, the time increases to 3.5 seconds +- 10 percent.
 handle_special_key_break:
-        lxi     h,L0815
+        lxi     h,track_processed_key
         push    h               ; Return address.
         lda     online_flags
         ora     a
         rnz                     ; Return if local.
 
-        call    click_the_keyclick
+        call    request_keyclick
 
         lxi     b,(PUSART_COMMAND_DTR << 8) | $0e       ; BREAK without SHIFT
         lxi     h,keys_flag
@@ -544,46 +544,46 @@ handle_special_key_break:
         ori     PUSART_COMMAND_SBRK
         ora     b               ; Maybe bring in the DTR bit.
         out     OUT_PUSART_COMMAND
-        lda     incremented_in_vfreq
+        lda     vfreq_tick_count
         add     c
-        mov     c,a             ; Then: c + incremented_in_vfreq.
+        mov     c,a             ; Then: c + vfreq_tick_count.
 .loop:
         push    b
         call    keyboard_rx_check
         pop     b
-        lda     incremented_in_vfreq
+        lda     vfreq_tick_count
         cmp     c
-        jnz     .loop           ; While incremented_in_vfreq (now) is not then.
-        jmp     L0394
+        jnz     .loop           ; While vfreq_tick_count (now) is not then.
+        jmp     apply_online_modem_outputs
 
 ; c:  character to parse
 reset_parameter:
-        lxi     h,L0812
+        lxi     h,finish_keyboard_item
         push    h
         xra     a
         sta     cs_parameter_array      ; Clear first entry.
-        sta     question_for_lh         ; Clear it.
+        sta     csi_private_prefix      ; Clear it.
         lxi     h,setup_intensity
         mov     a,c
         sui     $41
         mov     b,a
         mov     a,m
-        jz      L0222
+        jz      decrease_screen_intensity
         dcr     b
-        jz      L0226
+        jz      increase_screen_intensity
         dcr     b
         jz      cs_cursor_right
         dcr     b
         jz      cs_cursor_left
         ret
 
-L0222:
+decrease_screen_intensity:
         dcr     a
         rm
         mov     m,a
         ret
 
-L0226:
+increase_screen_intensity:
         inr     a
         cpi     $20
         rz
@@ -596,24 +596,24 @@ handle_key_no_scroll:
         ani     SWITCHPACK2_AUTO_XON_XOFF
         lxi     h,online_flags
         ora     m
-        jnz     L0841           ; Jump if machine is in local mode.
-        lda     L21BF
+        jnz     finish_keyboard_scan           ; Jump if machine is in local mode.
+        lda     outgoing_xoff_sources
         lxi     b,$0200 | CHAR_XON
         ana     b
-        jnz     L0245
+        jnz     apply_no_scroll_flow_control
         mvi     c,CHAR_XOFF
 
-L0245:
+apply_no_scroll_flow_control:
         mov     a,c
         sui     CHAR_XON
         sta     silo_getc_disable
-        call    L0F7E
-        jmp     L0812
+        call    update_tx_flow_control
+        jmp     finish_keyboard_item
 
 ; Reinitialize the display after the confidence test. Show the result
 ; bits as an error code; bit 7 selects reverse field for a failure in
 ; repeat mode and is masked off before rendering the code.
-L0251:
+display_confidence_test_result:
         di
         lxi     sp,top_of_stack
         lxi     h,ram_begin
@@ -630,7 +630,7 @@ L0251:
         sta     avo_is_not_installed
 
 .avo_check_done:
-        call    L03A2
+        call    initialize_display_and_serial
         lda     number_of_columns
         dcr     a
         sta     cursposx_max
@@ -655,9 +655,9 @@ L0251:
         sta     online_flags
 
 .4:
-        call    L0BF2
+        call    reset_character_set_selection
         lxi     b,$0000 | CHAR_XON
-        call    L0F7E
+        call    update_tx_flow_control
         jmp     main_loop
 
 initialize_variables0:
@@ -666,14 +666,14 @@ initialize_variables0:
         mvi     b,$00
         call    memset
         cma
-        sta     L2104           ; Default saved AVO character attribute ($FF).
+        sta     saved_character_attribute_avo           ; Default saved AVO character attribute ($FF).
         lxi     h,line0ptr
-        shld    L2052
+        shld    initial_line0_link_ptr
         lxi     h,screen_22d0_user_lines_begin
         shld    screen_ram_cursor_pos
         ret
 
-L02C0:
+initialize_display_ram:
         call    set_parser_state_to_idle_and_return
         lxi     h,ram_begin
         lxi     d,initdata_for_screen
@@ -723,12 +723,12 @@ initialize_variables1:
         mvi     a,CFG_BLINK_ATTR_COUNTER_RELOAD
         sta     blink_attr_counter
         mvi     a,$01
-        sta     smooth_scroll_term_b
+        sta     smooth_scroll_step_bcd
         sta     terminal_parameters_request_type
         lxi     h,$07ff
-        shld    L2149
+        shld    unidentified_ram_word_2149
         mvi     a,$02
-        sta     keyboard_rx_free
+        sta     keyboard_repeat_interval_count
         mvi     a,~CHAR_ATTR_ALT_CHAR_L
         sta     character_attribute_avo
         ; On initializing the VT105, the M7071 forces the GRAPHICS FLAG low
@@ -751,11 +751,11 @@ initialize_variables1:
 write_pusart_registers:
         mvi     a,PUSART_COMMAND_IR     ; Internal reset
         out     OUT_PUSART_COMMAND
-        lda     baud_rage_tenerator
+        lda     baud_rate_generator_byte
         out     OUT_BAUD_RATE_GENERATOR
         lda     mode_byte_for_pusart
         out     OUT_PUSART_COMMAND
-        call    L0394
+        call    apply_online_modem_outputs
         mvi     a,NVR_LATCH_BIT4
         sta     nvr_latch_for_standby
         out     OUT_NVR_LATCH
@@ -795,12 +795,12 @@ reconfigure_display:
         out     OUT_VIDEO_PROCESSOR_DC011
         ret
 
-L036B:
+apply_dc012_display_attributes:
         lda     switchpack1
         ani     SWITCHPACK1_SCREEN
-        jnz     L0375
+        jnz     write_dc012_display_attributes
         mvi     a,%0001         ; SET_REVERSE_FIELD_OFF
-L0375:
+write_dc012_display_attributes:
         ori     DC012_SET_REVERSE_FIELD_ON
         out     OUT_VIDEO_PROCESSOR_DC012
         lda     screen_attr_underline
@@ -811,8 +811,8 @@ L0375:
 fill_the_entire_screen_area:
         lda     setup_132columns
         ora     a
-        jz      L0B63           ; Jump on 80 columns.
-        jmp     L0B77           ; Stay when 132.
+        jz      initialize_80_column_screen           ; Jump on 80 columns.
+        jmp     initialize_132_column_screen           ; Stay when 132.
 
 ; b:  number of bytes
 ; de: source
@@ -827,23 +827,23 @@ memcpy:
         jnz     memcpy          ; Loop until everything has been copied.
         ret
 
-L0394:
+apply_online_modem_outputs:
         lda     online_flags
         ora     a
         mvi     a,$01
         jnz     .local
         mvi     a,$05
 .local:
-        jmp     L1F7B
+        jmp     write_modem_outputs
 
-L03A2:
+initialize_display_and_serial:
         call    fill_the_entire_screen_area
         call    configure_the_pusart
-        call    L036B
+        call    apply_dc012_display_attributes
         jmp     reconfigure_display
 
 main_loop:
-        call    something_with_uart_and_keyboard
+        call    service_keyboard_and_uart_tx
         call    receive_character_processor
         lxi     h,setup_pend
         mov     a,m
@@ -885,7 +885,7 @@ receiver_enter:
 receiver_without_error:         ; Also entered with SUB after error handling.
         mov     a,c
         cpi     ASCII_DEL
-        jz      L0437           ; Jump if RX data is ASCII DEL (Delete)
+        jz      receiver_send_flow_control           ; Jump if RX data is ASCII DEL (Delete)
 
         lda     switchpack2
         ani     SWITCHPACK2_AUTO_XON_XOFF
@@ -912,7 +912,7 @@ receiver_flowdone:
         mov     b,a
         lda     silo_rx_rd
         sub     b               ; Read pointer minus new write pointer.
-        jnz     L0427
+        jnz     normalize_silo_free_space
 
         ; Advancing would make the full ring look empty. Restore the
         ; write pointer (discarding the new byte) and replace the second
@@ -923,25 +923,25 @@ receiver_flowdone:
         ani     $bf
         mov     l,a
         mvi     m,ASCII_SUB
-        jmp     L0431
+        jmp     request_silo_xoff
 
 ; Normalize the pointer difference modulo 64. For a nonempty ring this
 ; is 64 minus the queued byte count. Request XOFF at exactly 32 queued
 ; bytes; the overflow path above also requests XOFF.
-L0427:
-        jp      L042C
+normalize_silo_free_space:
+        jp      check_silo_xoff_threshold
         adi     $40
 
-L042C:
+check_silo_xoff_threshold:
         cpi     $20
-        jnz     L0437
+        jnz     receiver_send_flow_control
 
-L0431:
+request_silo_xoff:
         lxi     b,$0100 | CHAR_XOFF
-        call    L0F7E
+        call    update_tx_flow_control
 
-L0437:
-        call    L0E47
+receiver_send_flow_control:
+        call    send_pending_flow_control
 
 receiver_return:
         ; Restore program state.
@@ -955,15 +955,15 @@ receiver_return:
 receiver_got_xon:
         mvi     a,$fe           ; Clear bit 0, which is the only one defined.
         ana     m
-        jmp     L0447
+        jmp     store_received_xoff_state
 
 receiver_got_xoff:
         mvi     a,$01           ; Set bit 0.
         ora     m
 
-L0447:
+store_received_xoff_state:
         mov     m,a             ; Write back new XOFF state variable.
-        jmp     L0437
+        jmp     receiver_send_flow_control
 
 ; These are pairs of (non-shifted,shifted) ASCII values.
 ; The table is used by the routine at process_keyboard_item.
@@ -1089,40 +1089,40 @@ vfreq_handler:
         push    psw
         push    h
         push    d
-        call    L104E
+        call    commit_scroll_links
         push    b
         mvi     a,DC012_CLEAR_VFREQ_INT
         out     OUT_VIDEO_PROCESSOR_DC012       ; Acknowledge the interrupt.
         ei                                      ; Global interrupt enable.
-        lda     poll_scroll_pend1
+        lda     smooth_scroll_active
         ora     a
         jnz     .smooth_scroll
-        lxi     h,poll_scroll_pend0
+        lxi     h,smooth_scroll_request
         ora     m
         jz      .maybe_sound_the_bell
         ; Consume the signed request and splice a blank backing line
         ; into the DMA chain at the edge that is entering the display.
         mvi     a,$01
-        sta     poll_scroll_pend1
+        sta     smooth_scroll_active
         ora     m
         mvi     m,$00
         mvi     a,$01
-        sta     smooth_scroll_term_b
+        sta     smooth_scroll_step_bcd
         lda     scroll_region_bottom
         jp      .1
         mvi     a,$99
-        sta     smooth_scroll_term_b
+        sta     smooth_scroll_step_bcd
         lda     scroll_region_top
         dcr     a
 .1:
-        call    L122F
-        sta     L207A
+        call    stage_scroll_line_insertion
+        sta     scroll_links_pending
 .smooth_scroll:
         ; BCD $01/$99 advances the DC012 offset by +1/-1 modulo ten.
         ; Program the low and high portions of the same scan-line offset.
-        lxi     b,smooth_scroll_term_b
+        lxi     b,smooth_scroll_step_bcd
         ldax    b               ; Get scroll index.
-        lxi     h,smooth_scroll_term_a
+        lxi     h,smooth_scroll_offset
         add     m
         daa
         ani     $0f             ; Keep low nibble
@@ -1141,7 +1141,7 @@ vfreq_handler:
         jnz     .maybe_sound_the_bell
         ; Back at zero after ten steps. Stage the final list links for
         ; the next vertical interrupt.
-        sta     poll_scroll_pend1
+        sta     smooth_scroll_active
         ldax    b
         ora     a
         lda     scroll_region_bottom
@@ -1149,8 +1149,8 @@ vfreq_handler:
         lda     scroll_region_top
         dcr     a
 .2:
-        call    L11CE
-        sta     L207A
+        call    stage_scroll_line_removal
+        sta     scroll_links_pending
 
 .maybe_sound_the_bell:
         lxi     h,bell_indicator
@@ -1200,11 +1200,11 @@ vfreq_handler:
         ; initiates the scanning process in the keyboard."
         mvi     a,KEYBOARD_STATUS_START_SCAN
         sta     state_for_keyboard_scan
-        lxi     h,incremented_in_vfreq
+        lxi     h,vfreq_tick_count
         inr     m
         lda     setup_intensity
         out     OUT_BRIGHTNESS_DA_LATCH
-        lda     baud_rage_tenerator
+        lda     baud_rate_generator_byte
         out     OUT_BAUD_RATE_GENERATOR         ; Installed every vblank.
         lda     nvr_latch_for_standby
         out     OUT_NVR_LATCH
@@ -1221,7 +1221,7 @@ receive_character_processor:
         rnz                     ; Return if local or in setup.
         call    silo_getc
         rz                      ; Return if the SILO is empty or paused.
-L0593:
+process_input_byte:
         ; If the machine is in setup or if the graphics processor is on,
         ; then jump into the parser without considering control characters.
         ; Else process control character or go into the current parser
@@ -1273,7 +1273,7 @@ parse_graphics_processor_wait_not_busy:
         mov     c,a             ; Save the received character.
 .loop:
         push    b
-        call    something_with_uart_and_keyboard
+        call    service_keyboard_and_uart_tx
         pop     b
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_GRAPHICS_FLAG_L
@@ -1445,7 +1445,7 @@ silo_getc:
         ; The normalized gap is $30: 16 bytes remain after this read.
         ; Release the SILO's XOFF request; another source can keep it set.
         lxi     b,$0100 | CHAR_XON
-        call    L0F7E
+        call    update_tx_flow_control
 .ret:
         mov     a,d
         ora     a
@@ -1458,7 +1458,7 @@ keyboard_enter:
         mov     e,a
         ani     KEYS_FLAG_LAST_KEY
         rz                      ; Return if keyboard is not connected (?).
-        lxi     h,L0841
+        lxi     h,finish_keyboard_scan
         push    h
         mov     a,e
         ani     KEYS_FLAG_COUNTER
@@ -1466,38 +1466,38 @@ keyboard_enter:
         jm      .1              ; Jump when not overflow.
 
         xra     a
-        sta     some_key_state  ; Store zero.
+        sta     previous_untracked_keycode  ; Store zero.
         ret
 
 .1:
         mov     d,a
         mvi     c,$00
-        mvi     b,$04           ; Number of entries in another_key_buffer.
-        lxi     h,another_key_buffer
+        mvi     b,$04           ; Number of entries in held_key_buffer.
+        lxi     h,held_key_buffer
 .loop0:
-        mov     a,m             ; Load key from another_key_buffer.
+        mov     a,m             ; Load key from held_key_buffer.
         ora     a
         jz      .loop0next
 
-        ; Save state for the outer loop (another_key_buffer).
+        ; Save state for the outer loop (held_key_buffer).
         push    h
         push    b
-        ; Try find the entry from another_key_buffer in new_key_buffer[0..3].
+        ; Try find the entry from held_key_buffer in keyboard_scan_key_buffer[0..3].
         mvi     b,$03
-        lxi     h,new_key_buffer
+        lxi     h,keyboard_scan_key_buffer
 .loop1:
         cmp     m
         jz      .loop1end
-        inx     h               ; Next in new_key_buffer.
+        inx     h               ; Next in keyboard_scan_key_buffer.
         dcr     b               ; Decrement loop index.
         jp      .loop1          ; End loop.
 .loop1end:
-        ; Restore state for the outer loop (another_key_buffer).
+        ; Restore state for the outer loop (held_key_buffer).
         pop     b
         pop     h
 
         jz      .hit0           ; Jump if there was a hit.
-        mvi     m,0             ; Else clear entry at another_key_buffer[i].
+        mvi     m,0             ; Else clear entry at held_key_buffer[i].
         dcr     c
 .hit0:
         inr     c
@@ -1530,7 +1530,7 @@ keyboard_auto_repeat:
         mov     a,e
         ani     $10
         rnz
-        lda     some_key_code
+        lda     last_processed_keycode
         lxi     h,keyboard_auto_repeat_ignore
         mvi     b,keyboard_auto_repeat_ignore_sizeof
 .loop2:
@@ -1540,10 +1540,10 @@ keyboard_auto_repeat:
         dcr     b
         jnz     .loop2
 
-        lxi     h,keyboard_rx_free
+        lxi     h,keyboard_repeat_interval_count
         dcr     m
         rnz                     ; Return if not zero.
-        mvi     m,$02           ; keyboard_rx_free := 2
+        mvi     m,$02
         lda     keyboard_auto_repeat_count
         cpi     $ff
         rnz
@@ -1551,9 +1551,9 @@ keyboard_auto_repeat:
         cpi     $01
         rnz
 
-        ; Loop over entries in another_key_buffer.
+        ; Loop over entries in held_key_buffer.
         mvi     b,4
-        lxi     h,another_key_buffer
+        lxi     h,held_key_buffer
 .loop3:
         mov     a,m             ; Load item and check for zero.
         ora     a
@@ -1571,44 +1571,44 @@ keyboard_auto_repeat_return:
         mov     a,c
         cpi     $04
         rp
-        lxi     b,new_key_buffer
+        lxi     b,keyboard_scan_key_buffer
 
-L074E:
-        lxi     h,another_key_buffer
+find_new_scan_key:
+        lxi     h,held_key_buffer
 
-L0751:
+compare_held_key:
         mov     a,m
         ora     a
-        jz      L075B
+        jz      advance_held_key_search
         ldax    b
         cmp     m
-        jz      L0766
+        jz      advance_scan_key_search
 
-L075B:
+advance_held_key_search:
         inx     h
         mov     a,l
         cpi     $72
-        jnz     L0751
+        jnz     compare_held_key
         ldax    b
-        jmp     L076C
+        jmp     check_untracked_scan_key
 
-L0766:
+advance_scan_key_search:
         inx     b
         dcr     d
-        jnz     L074E
+        jnz     find_new_scan_key
         ret
 
-L076C:
+check_untracked_scan_key:
         mov     b,a
-        lda     some_key_state
+        lda     previous_untracked_keycode
         cmp     b
         mov     a,b
-        sta     some_key_state
+        sta     previous_untracked_keycode
         rnz
 
 process_keyboard_item:
         pop     h
-        sta     some_key_code
+        sta     last_processed_keycode
         cpi     KEY_SETUP
         jz      handle_key_setup
         cpi     KEY_NO_SCROLL
@@ -1617,7 +1617,7 @@ process_keyboard_item:
         mov     e,a             ; Save a.
         lda     keyboard_is_locked
         ora     a
-        jnz     L0841           ; Jump if keyboard is locked.
+        jnz     finish_keyboard_scan           ; Jump if keyboard is locked.
         mov     a,e             ; Restore a.
         ; Transformation is used to compress the key array. This works
         ; because there are codes which will never show up.
@@ -1699,9 +1699,9 @@ process_keyboard_item:
         cpi     ' '
         jz      .less_than_sqb
         cpi     '{'
-        jc      L0841
+        jc      finish_keyboard_scan
         cpi     $7f
-        jnc     L0841
+        jnc     finish_keyboard_scan
 
 .less_than_sqb:
         ani     $9f
@@ -1718,47 +1718,45 @@ process_keyboard_item:
         pop     psw
 
 ; Mark the last byte of a keyboard sequence (also used for single keys).
-uart_putc_urgent:
+uart_enqueue_key_final_byte:
         ori     $80
         call    uart_putc
 
-L0812:
-        call    click_the_keyclick
+finish_keyboard_item:
+        call    request_keyclick
 
-; Try find some_key_code in array at another_key_buffer.
-; If found, then clear out lots of keyboard state.
-L0815:
-        lda     some_key_code
+; If the key is already tracked, finish the scan without adding it again.
+track_processed_key:
+        lda     last_processed_keycode
         mvi     d,4
-        lxi     h,another_key_buffer
+        lxi     h,held_key_buffer
 .loop0:
         cmp     m
-        jz      L0841
+        jz      finish_keyboard_scan
         inx     h
         dcr     d
         jnz     .loop0
 
-; Try find a zero byte in array at another_key_buffer.
-; If found, then fill in with some_key_code, clear out lots of keyboard state.
+; Otherwise, look for an empty slot in the held-key buffer.
         mvi     d,4
-        lxi     h,another_key_buffer
+        lxi     h,held_key_buffer
 .loop1:
         mov     a,m
         ora     a
-        jz      L0838
+        jz      store_held_key
         inx     h
         dcr     d
         jnz     .loop1
 
-        jmp     L0841
+        jmp     finish_keyboard_scan
 
-L0838:
-        lda     some_key_code
+store_held_key:
+        lda     last_processed_keycode
         mov     m,a
         mvi     a,KEYBOARD_AUTO_REPEAT_RELOAD
         sta     keyboard_auto_repeat_count
 
-L0841:
+finish_keyboard_scan:
         xra     a
         lxi     h,keys_flag
         mov     d,m             ; Save keys_flag.
@@ -1766,7 +1764,7 @@ L0841:
         inx     h
         mov     m,d             ; keys_flag_prev := old keys_flag
 
-        ; Clear 4 bytes starting at new_key_buffer.
+        ; Clear 4 bytes starting at keyboard_scan_key_buffer.
         inx     h
         mvi     d,4
 .loop:
@@ -1776,7 +1774,7 @@ L0841:
         jnz     .loop
         ret
 
-click_the_keyclick:
+request_keyclick:
         lda     switchpack2
         ani     SWITCHPACK2_KEYCLICK
         rz
@@ -1802,40 +1800,40 @@ cs_invoke_confidence_test:
         mov     d,a             ; d := 0
         lda     cs_parameter_array+1
         mov     e,a             ; e := parameter[1]
-L086F:
+run_selected_confidence_tests:
         mvi     a,$01
         ana     e
         jnz     power_up_and_test_in_e  ; Jump if e has bit 0 set.
-L0875:
+run_selected_loopback_tests:
         mov     a,d
         ora     a
-        cnz     L08A7
+        cnz     record_confidence_test_failure
         push    d
-        call    L17BE
+        call    show_nvr_wait_line
         pop     d
         mvi     a,$02
         ana     e
         cnz     data_loopback_test
         mvi     a,$08           ; Record serial data loopback failure on carry.
-        cc      L08A7
+        cc      record_confidence_test_failure
         mvi     a,$04
         ana     e
-        cnz     L1F62
+        cnz     modem_loopback_test
         mvi     a,$10           ; Record modem-signal loopback failure on carry.
-        cc      L08A7
+        cc      record_confidence_test_failure
         mov     a,d
         ora     a
-        jnz     L08A0
+        jnz     finish_confidence_test
         mvi     a,$08
         ana     e
-        jnz     L086F           ; Repeat only while all selected tests pass.
+        jnz     run_selected_confidence_tests           ; Repeat only while all selected tests pass.
 
-L08A0:
+finish_confidence_test:
         mov     a,d
         sta     ram_begin
-        jmp     L0251
+        jmp     display_confidence_test_result
 
-L08A7:
+record_confidence_test_failure:
         ora     d
         mov     d,a
         mvi     a,$08
@@ -2025,7 +2023,7 @@ cc_lf:
         mvi     a,$ff
         sta     clear_line_pending
         inr     m                       ; HL still points to pending scroll: +1.
-        call    L0FE6
+        call    rotate_line_map_up
 
         ; Vertical refresh clears the spare line before we use it.
 .wait_for_clear_line:
@@ -2040,13 +2038,13 @@ cc_ack:
         ret
 
 cc_lf_jump_scroll:
-        call    L101A
-        jmp     redraw_cursor2
+        call    jump_scroll_up
+        jmp     invalidate_and_redraw_cursor
 
 prepare_for_escape_sequence:
         xra     a
         sta     esc_intermediate_character      ; Clear it.
-        sta     question_for_lh
+        sta     csi_private_prefix
         lxi     h,parse_escape_sequence
         jmp     set_parser_state_and_return
 
@@ -2348,26 +2346,26 @@ parse_vt52_direct_cursor_address:
         call    set_parser_state_to_idle_and_return
         jmp     redraw_cursor
 
-L0B63:
+initialize_80_column_screen:
         xra     a
         sta     setup_132columns
-        call    L10AD
+        call    reset_scroll_and_fill_screen_ram
         mvi     c,80
-        call    L10F9
-        call    L114C
+        call    initialize_screen_dma_chain
+        call    initialize_screen_line_maps
         mvi     c,80
-        jmp     L0B89
+        jmp     apply_screen_geometry
 
-L0B77:
+initialize_132_column_screen:
         mvi     a,1
         sta     setup_132columns
-        call    L10AD
+        call    reset_scroll_and_fill_screen_ram
         mvi     c,132
-        call    L10F9
-        call    L114C
+        call    initialize_screen_dma_chain
+        call    initialize_screen_line_maps
         mvi     c,132
 
-L0B89:
+apply_screen_geometry:
         xra     a
         sta     scroll_region_top
         call    get_lines_and_columns
@@ -2378,7 +2376,7 @@ L0B89:
         call    reconfigure_display
         call    use_new_origin_mode
         mvi     a,$01
-        jmp     L0FAA
+        jmp     wait_vfreq_ticks
 
 ; This is the opposite of line feed. See cc_lf.
 esc_reverse_index:
@@ -2404,7 +2402,7 @@ esc_reverse_index:
         mvi     a,$ff
         sta     clear_line_pending
         dcr     m                       ; HL still points to pending scroll: -1.
-        call    L0FEB
+        call    rotate_line_map_down
 
         ; Vertical refresh clears the spare line before we use it.
 .wait_for_clear_line:
@@ -2416,8 +2414,8 @@ esc_reverse_index:
         ret
 
 .jump_scroll:
-        call    L102D
-        jmp     redraw_cursor2
+        call    jump_scroll_down
+        jmp     invalidate_and_redraw_cursor
 
 esc_keypad_application_mode:
         lxi     h,application_keypad_mode
@@ -2435,7 +2433,7 @@ vt52_seq_lt:
         mov     a,m
         ori     SWITCHPACK2_ANSI
         mov     m,a
-L0BF2:
+reset_character_set_selection:
         lda     switchpack3
         ani     SWITCHPACK3_UK
         mvi     h,CHARSET_US    ; Something with dollar symbol.
@@ -2444,7 +2442,7 @@ L0BF2:
 .us:
         mov     l,h
         shld    charset_for_g0 ; store l and h to memory.
-        shld    charset_for_something0
+        shld    extra_charset_slot_2
         xra     a
         sta     charset_state           ; Store 0.
         ret
@@ -2649,7 +2647,7 @@ respond_to_identify_terminal:
         jmp     uart_put_string
 
 cs_device_status_report:
-        lda     question_for_lh
+        lda     csi_private_prefix
         ora     a
         rnz
         mov     a,b
@@ -2702,11 +2700,11 @@ respond_with_the_active_position:
         mov     a,b
         sub     c
         inr     a
-        call    L0D7A
+        call    append_unsigned_decimal
         call    put_semicolon
         lda     cursposx
         inr     a
-        call    L0D7A
+        call    append_unsigned_decimal
         mvi     m,'R' | $80
         jmp     uart_put_string
 
@@ -2720,46 +2718,46 @@ esc_hard_copy:
         out     OUT_GRAPHICS_PORT
         nop
 
-L0D6F:
-        call    something_with_uart_and_keyboard
+wait_for_graphics_flag_low:
+        call    service_keyboard_and_uart_tx
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_GRAPHICS_FLAG_L
-        jnz     L0D6F           ; If option is not installed then jump.
+        jnz     wait_for_graphics_flag_low
         ret
 
-L0D7A:
+append_unsigned_decimal:
         mov     e,a
         mvi     d,$30
         mvi     c,$64
-        call    L0D99
-        jz      L0D88
+        call    extract_decimal_digit
+        jz      append_decimal_tens
         mov     m,a
         inx     h
         dcr     d
 
-L0D88:
+append_decimal_tens:
         mvi     c,$0a
-        call    L0D99
-        jz      L0D93
+        call    extract_decimal_digit
+        jz      append_decimal_units
         dcr     d
         mov     m,a
         inx     h
 
-L0D93:
+append_decimal_units:
         mov     a,e
         ori     $30
         mov     m,a
         inx     h
         ret
 
-L0D99:
+extract_decimal_digit:
         mov     a,e
         mvi     b,$30
 
-L0D9C:
+subtract_decimal_place:
         inr     b
         sub     c
-        jp      L0D9C
+        jp      subtract_decimal_place
         add     c
         dcr     b
         mov     e,a
@@ -2803,13 +2801,13 @@ cs_tabulation_clear:
         mov     a,b
         ora     a
         jnz     .1
-        call    L0DE5
+        call    clear_tab_at_cursor
         ret
 
 .1:
         cpi     $03
         rnz
-        call    L0DEC
+        call    clear_all_tab_stops
         ret
 
 ; Set one horizontal stop at the active position.
@@ -2822,23 +2820,23 @@ esc_horizontal_tabulation_set:
         mov     m,a             ; And store it back.
         ret
 
-L0DE5:
+clear_tab_at_cursor:
         call    get_tab_for_active_position
         cma
         ana     m
         mov     m,a
         ret
 
-L0DEC:
+clear_all_tab_stops:
         lxi     h,tabs
 
-L0DEF:
+clear_tab_bitmap_byte:
         xra     a
         mov     m,a
         inx     h
         mov     a,l
         cpi     $a2
-        jnz     L0DEF
+        jnz     clear_tab_bitmap_byte
         ret
 
 ; Horizontal Tab: Moves cursor to the next tab stop, or to the
@@ -2907,7 +2905,7 @@ get_bitmap_bit_loop:
         rrc             ; Only zero bits will be shifted in.
         jmp     get_bitmap_bit_loop
 
-L0E3E:
+poll_online_urgent_tx:
         lda     online_flags
         lxi     h,is_in_setup
         ora     m
@@ -2915,11 +2913,11 @@ L0E3E:
         rnz
 ; Send a pending XON/XOFF when the PUSART can accept a byte. This path
 ; does not honor the host's XOFF; the regular output path checks it.
-L0E47:
+send_pending_flow_control:
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_XMIT_FLAG_H
         rz                      ; Return if the PUSART cannot accept a byte.
-        lxi     h,transmitter_urgent_char1
+        lxi     h,pending_flow_control_byte
         mov     a,m
         ora     a
         mvi     m,$00           ; Clear the pending flag, not the last request.
@@ -2932,13 +2930,13 @@ L0E47:
 ; Poll for transmit work. Online, try urgent flow control first; then
 ; require TxRDY and no host XOFF for ordinary output. Local/SET-UP output
 ; goes back through the parser without waiting for the PUSART.
-handle_some_uart:
+service_uart_tx:
         di
-        call    L0E3E           ; Put at most one character.
+        call    poll_online_urgent_tx           ; Put at most one character.
         ei
         mov     a,b
         ora     a
-        jnz     L0E6D
+        jnz     dispatch_tx_work
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_XMIT_FLAG_H
         rz                      ; If TX buffer is not empty then return.
@@ -2948,12 +2946,12 @@ handle_some_uart:
 
 ; Continue an in-progress reply or multibyte key before selecting a
 ; new request. Otherwise, the lowest set bit of future_tx wins.
-L0E6D:
-        lxi     h,something_has_higher_prio_than_future_tx
+dispatch_tx_work:
+        lxi     h,tx_continuation_active
         mov     a,m
         ora     a
         jz      .parse_future_tx        ; Jump if no higher prio.
-        lhld    this_has_higher_prio_than_future_tx
+        lhld    tx_continuation_handler
         pchl
 
 .parse_future_tx:
@@ -2963,13 +2961,13 @@ L0E6D:
         mvi     e,0             ; Clear the command.
 .loop:
         rar                     ; Find lowest set bit and process it.
-        jc      .do_jumptable_for_callback
+        jc      .dispatch_future_tx
         inr     e               ; e += 2
         inr     e
         jmp     .loop
-.do_jumptable_for_callback:
+.dispatch_future_tx:
         mvi     d,0
-        lxi     h,jumptable_for_callback        ; e is the index.
+        lxi     h,future_tx_handlers    ; e is the index.
         dad     d
         mov     a,m
         inx     h
@@ -2977,16 +2975,16 @@ L0E6D:
         mov     l,a
         pchl
 
-jumptable_for_callback:
+future_tx_handlers:
         dw      respond_with_the_active_position
         dw      respond_with_the_terminal_parameters
         dw      respond_to_identify_terminal
         dw      respond_with_the_status
         dw      respond_with_the_answerback
-        dw      callback_for_future_tx_bit5
+        dw      send_keyboard_fifo_byte
 
 ; Remove the head of the nine-byte keyboard FIFO by shifting its tail.
-callback_for_future_tx_bit5:
+send_keyboard_fifo_byte:
         lxi     h,tx_fifo
         mov     b,m
         mov     d,h
@@ -3006,30 +3004,30 @@ callback_for_future_tx_bit5:
         dcr     m
         mov     a,m
         mov     c,a
-        jnz     L0EC1
+        jnz     check_fifo_keyboard_unlock
         lxi     h,future_tx
         mov     a,m
-        ani     ~FUTURE_TX_BIT5 ; No more TX.
+        ani     ~FUTURE_TX_KEYBOARD_FIFO ; FIFO is empty.
         mov     m,a
-L0EC1:
+check_fifo_keyboard_unlock:
         lda     online_flags
         ora     a
-        jnz     L0ECF
+        jnz     store_keyboard_lock_after_dequeue
         mov     a,c
         cpi     $05
-        jnc     L0ED2           ; Online: release the lock below five queued bytes.
+        jnc     update_keyboard_tx_continuation           ; Online: release the lock below five queued bytes.
         xra     a
-L0ECF:
+store_keyboard_lock_after_dequeue:
         sta     keyboard_is_locked
-L0ED2:
+update_keyboard_tx_continuation:
         mov     a,b
         ani     $80
         ral
         cmc
         rar                     ; Keep this callback active if bit 7 was clear.
-        sta     something_has_higher_prio_than_future_tx
-        lxi     h,callback_for_future_tx_bit5
-        shld    this_has_higher_prio_than_future_tx
+        sta     tx_continuation_active
+        lxi     h,send_keyboard_fifo_byte
+        shld    tx_continuation_handler
 uart_put_char:
         mov     a,b
         ani     $7f
@@ -3038,7 +3036,7 @@ uart_put_char:
         lxi     h,is_in_setup
         ora     m
         mov     a,b
-        jnz     L0593           ; If local or in setup then process as local.
+        jnz     process_input_byte           ; If local or in setup then process as local.
         out     OUT_PUSART_DATA
         ret
 
@@ -3046,13 +3044,13 @@ uart_put_char:
 ; polls. Bit 7 on the final byte releases the continuation slot.
 uart_put_string:
         lxi     h,.uart_put_handler
-        shld    this_has_higher_prio_than_future_tx
+        shld    tx_continuation_handler
         xra     a
-        sta     uart_put_string_state                           ; Store 0.
+        sta     tx_string_offset
         inr     a
-        sta     something_has_higher_prio_than_future_tx        ; Store 1.
+        sta     tx_continuation_active
 .uart_put_handler:
-        lxi     h,uart_put_string_state
+        lxi     h,tx_string_offset
         mov     a,m
         inr     m               ; Increment the state.
         lxi     h,uart_tx_buf
@@ -3063,7 +3061,7 @@ uart_put_string:
         ora     a
         jp      uart_put_char   ; Jump if bit 7 is 0 (more characters).
         xra     a
-        sta     something_has_higher_prio_than_future_tx        ; Store 0.
+        sta     tx_continuation_active
         jmp     uart_put_char
 
 ; A is a seven-bit character with bit 7 set at the end of a key's
@@ -3084,7 +3082,7 @@ uart_putc:
 .auto_xon_xoff_is_off:
         lxi     h,future_tx
         mov     a,m
-        ori     FUTURE_TX_BIT5
+        ori     FUTURE_TX_KEYBOARD_FIFO
         mov     m,a
 .again:
         lxi     h,tx_fifo_count
@@ -3106,14 +3104,14 @@ uart_putc:
 .fifo_done:
         lda     online_flags
         ora     a
-        jnz     L0F5B
+        jnz     store_fifo_keyboard_lock
         mvi     a,$05
         cmp     e               ; Online: lock from seven queued bytes (old count > 5).
         mvi     a,$00
         rar
-L0F5B:
+store_fifo_keyboard_lock:
         sta     keyboard_is_locked
-L0F5E:
+return_from_uart_putc:
         pop     d
         pop     h
         ret
@@ -3122,21 +3120,21 @@ prepare_urgent_char:
         mov     a,d
         ani     $7f
         mov     d,a
-        lxi     h,transmitter_urgent_char1
-        mov     a,m             ; Load transmitter_urgent_char1.
+        lxi     h,pending_flow_control_byte
+        mov     a,m
         ora     a
         jnz     .already_has_one
         dcx     h
-        mov     a,m             ; Load transmitter_urgent_char0.
+        mov     a,m
         cmp     d
         jnz     .already_has_one
         inx     h
-        mov     m,d             ; Store transmitter_urgent_char1.
+        mov     m,d
 .already_has_one:
         mov     c,d
         mvi     b,$02
-        call    L0F7E
-        jmp     L0F5E
+        call    update_tx_flow_control
+        jmp     return_from_uart_putc
 
 ; Update the terminal's outgoing flow-control state (online, automatic
 ; XON/XOFF only). C is XON or XOFF. B is the source mask: $01 for SILO
@@ -3144,7 +3142,7 @@ prepare_urgent_char:
 ; XOFF sets a source bit; XON clears one and is queued only when all
 ; sources have released their stops. Repeated requests are suppressed
 ; here unless the requested flow-control byte has changed.
-L0F7E:
+update_tx_flow_control:
         lda     switchpack2
         ani     SWITCHPACK2_AUTO_XON_XOFF
         rz                      ; Return if "AUTO XON XOFF" is "OFF".
@@ -3154,15 +3152,15 @@ L0F7E:
         rnz                     ; Return if local.
 
         mov     a,c
-        lxi     h,L21BF
+        lxi     h,outgoing_xoff_sources
         cpi     CHAR_XOFF
         mov     a,b             ; a: 0, 1 or 2
         jz      .is_xoff        ; If c = XOFF then jump.
 
         ; Release this source and keep SILO reads paused if bit 1 remains.
         cma                     ; Invert a.
-        ana     m               ; a := L21BF AND a.
-        mov     m,a             ; L21BF := a
+        ana     m
+        mov     m,a
         push    psw
         ani     $02
         sta     silo_getc_disable
@@ -3173,17 +3171,17 @@ L0F7E:
         ora     m
         mov     m,a
         mov     a,c
-        lxi     h,transmitter_urgent_char0
+        lxi     h,last_requested_flow_control_byte
         cmp     m
-        rz                      ; If transmitter_urgent_char0 = c then return.
+        rz                      ; Suppress a repeated request.
 
-        mov     m,a             ; transmitter_urgent_char0 := c.
+        mov     m,a             ; Save the last request.
         inx     h
-        mov     m,a             ; transmitter_urgent_char1 := c
+        mov     m,a             ; Queue it for transmission.
         ret
 
-L0FAA:
-        lxi     h,incremented_in_vfreq
+wait_vfreq_ticks:
+        lxi     h,vfreq_tick_count
         add     m               ; A is the delay in vertical interrupts (modulo 256).
 .loop:
         cmp     m
@@ -3192,25 +3190,25 @@ L0FAA:
         push    psw
         lda     is_in_setup
         ora     a
-        cz      something_with_uart_and_keyboard
+        cz      service_keyboard_and_uart_tx
         pop     psw
         pop     h
         jmp     .loop
 
 ; Mark the spare backing line as normal width and scrollable, then
 ; blank its characters and reset their attributes before linking it.
-L0FBE:
+clear_spare_scroll_line:
         lhld    screen_buffer_a_ptr
         mov     a,h
         ori     LINE_ATTR_SCROLL | LINE_ATTR_NORMAL | LINE_ADDR_2000
         mov     h,a
         shld    screen_buffer_a_ptr
 
-; Clear one line at the address encoded in HL. L0FCB instead takes the
-; number of character cells from A (used by SET-UP).
-L0FC8:
+; Clear one line at the address encoded in HL. The alternate entry
+; clear_screen_line_cells takes the cell count from A (used by SET-UP).
+clear_screen_line:
         lda     number_of_columns
-L0FCB:
+clear_screen_line_cells:
         mov     b,a
 
         mov     a,h
@@ -3233,18 +3231,18 @@ L0FCB:
         sta     clear_line_pending     ; Store $00.
         ret
 
-; Rotate the logical-to-physical map up (L0FE6) or down (L0FEB).
+; Rotate the logical-to-physical map within the scroll region.
 ; The spare line enters at one margin, and the displaced line becomes
 ; the next spare. Only that region and latofs[24] change; then invalidate
 ; the cached cursor row so the cursor is redrawn in the new backing line.
-L0FE6:
+rotate_line_map_up:
         mvi     b,$ff
-        jmp     L0FED
+        jmp     rotate_scroll_region_line_map
 
-L0FEB:
+rotate_line_map_down:
         mvi     b,$01
 
-L0FED:
+rotate_scroll_region_line_map:
         lxi     h,scroll_region_top
         mov     d,m
         inx     h               ; hl: scroll_region_bottom
@@ -3252,17 +3250,17 @@ L0FED:
         mov     a,b
         ora     a
         mov     a,d
-        jp      L0FFA
+        jp      get_line_map_rotation_start
         mov     a,e
 
-L0FFA:
+get_line_map_rotation_start:
         call    logical_line_to_physical_line
         mov     a,e
         sub     d
         mov     c,a
         lda     latofs+24
 
-L1003:
+rotate_line_map_entry:
         mov     d,m
         mov     m,a
         mov     a,b
@@ -3270,39 +3268,39 @@ L1003:
         mov     l,a
         dcr     c
         mov     a,d
-        jp      L1003
+        jp      rotate_line_map_entry
         ani     $7f
         sta     latofs+24
 
-redraw_cursor2:
+invalidate_and_redraw_cursor:
         mvi     a,$ff
         sta     cursposy_prev
         jmp     redraw_cursor
 
 ; Jump scroll: prepare the replacement line and rotate the map without
-; stepping the hardware offset. L102D is the downward counterpart.
-L101A:
-        call    probably_wait_for_a_scroll
+; stepping the hardware offset.
+jump_scroll_up:
+        call    wait_for_scroll_link_window
         lda     scroll_region_bottom
-        call    L122F
-        call    L0FE6
+        call    stage_scroll_line_insertion
+        call    rotate_line_map_up
         lda     scroll_region_top
         dcr     a
-        jmp     L103E
+        jmp     finish_jump_scroll
 
-L102D:
-        call    probably_wait_for_a_scroll
+jump_scroll_down:
+        call    wait_for_scroll_link_window
         lda     scroll_region_top
         dcr     a
-        call    L122F
-        call    L0FEB
+        call    stage_scroll_line_insertion
+        call    rotate_line_map_down
         lda     scroll_region_bottom
         dcr     a
 
-L103E:
-        call    L11CE
+finish_jump_scroll:
+        call    stage_scroll_line_removal
         ei
-        sta     L207A
+        sta     scroll_links_pending
         lxi     h,scroll_region_bottom
         mov     a,m
         dcx     h
@@ -3312,29 +3310,29 @@ L103E:
 
 ; Commit the two staged DMA links at the start of vertical refresh.
 ; A full-height jump scroll can also commit them directly.
-L104E:
-        lxi     h,L207A
+commit_scroll_links:
+        lxi     h,scroll_links_pending
         mov     a,m
         mvi     m,$00
         ora     a
         rz
-        lhld    L2056
+        lhld    staged_scroll_first_link
         xchg
-        lhld    L2058
+        lhld    staged_scroll_first_link_addr
         mov     m,d
         inx     h
         mov     m,e
-        lhld    L2179
+        lhld    staged_scroll_second_link
         xchg
-        lhld    L2075
+        lhld    staged_scroll_second_link_addr
         mov     m,d
-        inx     h               ; $2076
+        inx     h
         mov     m,e
 
-L106A:
-        lxi     h,L2056
-        shld    L2058
-        shld    L2075
+reset_scroll_link_targets:
+        lxi     h,staged_scroll_first_link
+        shld    staged_scroll_first_link_addr
+        shld    staged_scroll_second_link_addr
         ret
 
 ; Updates the following variables, based on cursposy:
@@ -3365,12 +3363,12 @@ memset:
 
 ; Wait while a smooth scroll is queued OR active. Bit 0 of C allows
 ; UART/keyboard service while waiting; bit 7 also waits out a pending
-; link commit. With bit 7 clear, HL returns pointing at poll_scroll_pend0.
+; link commit. With bit 7 clear, HL points to smooth_scroll_request on return.
 wait_for_the_current_scroll_to_end:
 .loop:
-        lxi     h,poll_scroll_pend0
+        lxi     h,smooth_scroll_request
         di
-        lda     poll_scroll_pend1
+        lda     smooth_scroll_active
         ora     m
         ei
         jz      .got0
@@ -3378,7 +3376,7 @@ wait_for_the_current_scroll_to_end:
         mov     a,c
         rar
         push    b
-        cc      something_with_uart_and_keyboard        ; Call if c(0) = 1.
+        cc      service_keyboard_and_uart_tx    ; Call if c(0) = 1.
         call    keyboard_rx_check
         pop     b
         jmp     .loop
@@ -3387,23 +3385,23 @@ wait_for_the_current_scroll_to_end:
         mov     a,c
         ral
         rnc                                             ; Return if c(7) = 0.
-        jmp     probably_wait_for_a_scroll              ; Do  it if c(7) = 1.
+        jmp     wait_for_scroll_link_window      ; If c(7) = 1.
 
-L10AD:
+reset_scroll_and_fill_screen_ram:
         ; Install line at 2006 which loops back on itself.
         lxi     h,(6<<8) | LINE_ATTR_NORMAL | LINE_ADDR_2000
         shld    line0ptr
         xra     a               ; a := 0
-        sta     poll_scroll_pend0
-        sta     poll_scroll_pend1
-        sta     smooth_scroll_term_a
+        sta     smooth_scroll_request
+        sta     smooth_scroll_active
+        sta     smooth_scroll_offset
         out     OUT_VIDEO_PROCESSOR_DC012       ; Load scroll latch with 0.
         mvi     a,DC012_LOAD_HIGH_SCROLL
         out     OUT_VIDEO_PROCESSOR_DC012
-        call    L106A
+        call    reset_scroll_link_targets
         ei
         mvi     a,$01
-        call    L0FAA
+        call    wait_vfreq_ticks
 
         lxi     h,screen_22d0_user_lines_begin
         mov     a,h
@@ -3435,26 +3433,26 @@ L10AD:
         sta     cursor_attr     ; Clear cursor attribute.
         ret
 
-L10F9:
+initialize_screen_dma_chain:
         xra     a
-        sta     poll_scroll_pend0
-L10FD:
-        lda     poll_scroll_pend1
+        sta     smooth_scroll_request
+wait_for_no_active_smooth_scroll:
+        lda     smooth_scroll_active
         ora     a
-        jnz     L10FD
+        jnz     wait_for_no_active_smooth_scroll
         lxi     h,screen_22d0_user_lines_begin
         mvi     b,$00
         dad     b
         call    get_lines_and_columns
         inr     c
-        call    L1136
+        call    install_scrollable_line_links
         push    h
         mvi     b,$01
-        call    L1136
+        call    install_scrollable_line_links
         pop     h
         mvi     m,$7f
         inx     h
-        shld    L2054
+        shld    last_visible_line_link_ptr
         mvi     m,$70
         inx     h
         mvi     m,$06
@@ -3469,7 +3467,7 @@ L10FD:
         shld    line0ptr
         ret
 
-L1136:
+install_scrollable_line_links:
         mvi     m,$7f
         inx     h
         mov     d,h
@@ -3484,10 +3482,10 @@ L1136:
         mov     a,c
         call    add_a_to_hl
         dcr     b
-        jnz     L1136
+        jnz     install_scrollable_line_links
         ret
 
-L114C:
+initialize_screen_line_maps:
         lxi     h,plinestart
         inr     c
         inr     c
@@ -3496,7 +3494,7 @@ L114C:
         mvi     b,$00
         mvi     a,25
 
-L1159:
+store_physical_line_address:
         mov     m,e
         inx     h
         mov     m,d
@@ -3505,7 +3503,7 @@ L1159:
         dad     b
         xchg
         dcr     a
-        jnz     L1159
+        jnz     store_physical_line_address
         sta     scroll_region_top
         call    get_lines_and_columns
         mov     a,b
@@ -3515,10 +3513,10 @@ L1159:
         lhld    plinestart+(2*24)
         mvi     a,23
         cmp     b
-        jz      L117E
+        jz      initialize_spare_line_and_latofs
         lhld    plinestart+(2*14)
 
-L117E:
+initialize_spare_line_and_latofs:
         mov     a,h
         ori     LINE_ATTR_SCROLL | LINE_ATTR_NORMAL | LINE_ADDR_2000
         mov     h,a
@@ -3536,29 +3534,29 @@ L117E:
 
 ; Wait for a safe window to edit display links: no final commit
 ; pending, and either idle or mid-scroll without an imminent wrap.
-probably_wait_for_a_scroll:
+wait_for_scroll_link_window:
         di
-        lda     L207A
+        lda     scroll_links_pending
         ora     a
         jz      .loop1
 .loop0:
         ei
-        call    something_with_uart_and_keyboard
-        jmp     probably_wait_for_a_scroll
+        call    service_keyboard_and_uart_tx
+        jmp     wait_for_scroll_link_window
 
 .loop1:
-        lda     poll_scroll_pend1
+        lda     smooth_scroll_active
         ora     a
         jnz     .loop2
-        lda     poll_scroll_pend0
+        lda     smooth_scroll_request
         ora     a
         ei
         rz
         jmp     .loop0
 
 .loop2:
-        lda     smooth_scroll_term_b
-        lxi     h,smooth_scroll_term_a
+        lda     smooth_scroll_step_bcd
+        lxi     h,smooth_scroll_offset
         add     m
         daa
         ani     $0f
@@ -3581,9 +3579,9 @@ get_lines_and_columns:
 
 ; Stage the final link changes for a scroll. A identifies the line
 ; before the edit; a negative A selects the head link (line0ptr).
-L11CE:
+stage_scroll_line_removal:
         ora     a
-        jp      L11E8
+        jp      stage_removal_after_visible_line
         lxi     h,line0ptr
         push    h
         mov     a,m
@@ -3592,19 +3590,19 @@ L11CE:
         ori     $f0
         mov     h,a
         shld    screen_buffer_a_ptr
-        call    L1290
+        call    read_dma_next_link
         pop     h
         mov     b,d
         mov     c,e
-        jmp     L120A
+        jmp     stage_single_removal_link_address
 
-L11E8:
-        call    L127F
-        call    L1290
+stage_removal_after_visible_line:
+        call    get_dma_line_link
+        call    read_dma_next_link
         push    h
         push    d
         xchg
-        call    L1290
+        call    read_dma_next_link
         mov     b,d
         mov     c,e
         pop     d
@@ -3617,69 +3615,69 @@ L11E8:
         mov     a,h
         ori     $9f
         inr     a
-        jnz     L1211
-        call    L1299
+        jnz     stage_double_width_removal_links
+        call    locate_full_width_line_link
 
-L120A:
+stage_single_removal_link_address:
         di
-        shld    L2075
-        jmp     L1228
+        shld    staged_scroll_second_link_addr
+        jmp     store_staged_removal_link
 
-L1211:
-        call    L129D
+stage_double_width_removal_links:
+        call    decode_screen_ram_address
         lda     number_of_columns
         rrc
         mov     d,a
         call    add_a_to_hl
         inx     h
         di
-        shld    L2075
+        shld    staged_scroll_second_link_addr
         mov     a,d
         call    add_a_to_hl
         mov     m,b
         inx     h
         mov     m,c
 
-L1228:
+store_staged_removal_link:
         mov     h,b
         mov     l,c
-        shld    L2179
+        shld    staged_scroll_second_link
         ei
         ret
 
 ; Clear the spare line and prepare its insertion after the display
 ; line selected by A. A negative value selects the head link.
-L122F:
+stage_scroll_line_insertion:
         push    psw
-        call    L0FBE
+        call    clear_spare_scroll_line
         pop     psw
         ora     a
         lxi     h,line0ptr
-        jm      L1248
-        call    L127F
+        jm      stage_single_insertion_link_address
+        call    get_dma_line_link
         mov     a,h
         ori     $9f
         inr     a
-        jnz     L1252
-        call    L1299
+        jnz     stage_double_width_insertion_links
+        call    locate_full_width_line_link
 
-L1248:
+stage_single_insertion_link_address:
         di
-        shld    L2058
+        shld    staged_scroll_first_link_addr
         mov     b,m
         inx     h
         mov     c,m
-        jmp     L1271
+        jmp     link_spare_to_insertion_successor
 
-L1252:
-        call    L129D
+stage_double_width_insertion_links:
+        call    decode_screen_ram_address
         lda     number_of_columns
         rrc
         mov     b,a
         call    add_a_to_hl
         inx     h
         di
-        shld    L2058
+        shld    staged_scroll_first_link_addr
         mov     a,b
         mov     b,m
         inx     h
@@ -3692,10 +3690,10 @@ L1252:
         dcx     h
         mov     m,d
 
-L1271:
+link_spare_to_insertion_successor:
         lhld    screen_buffer_a_ptr
-        shld    L2056
-        call    L1299
+        shld    staged_scroll_first_link
+        call    locate_full_width_line_link
         mov     m,b
         inx     h
         mov     m,c
@@ -3703,36 +3701,36 @@ L1271:
         ret
 
 ; Follow the DMA chain from line0ptr to zero-based line A.
-; Return the encoded address in HL; L1290 reads that line's next link.
-L127F:
+; Return the encoded address in HL.
+get_dma_line_link:
         inr     a
         mov     b,a
         lxi     h,line0ptr
 
-L1284:
+follow_dma_line_link:
         mov     a,m
         inx     h
         mov     l,m
         mov     h,a
         dcr     b
         rz
-        call    L1299
-        jmp     L1284
+        call    locate_full_width_line_link
+        jmp     follow_dma_line_link
 
-L1290:
+read_dma_next_link:
         push    h
-        call    L1299
+        call    locate_full_width_line_link
         mov     d,m
         inx     h
         mov     e,m
         pop     h
         ret
 
-L1299:
+locate_full_width_line_link:
         call    add_number_of_columns_to_hl
         inx     h
 
-L129D:
+decode_screen_ram_address:
         mov     a,h
         ani     $0f
         ori     $20
@@ -3752,7 +3750,7 @@ esc_double_height_bottom:
         db      LINE_ATTR_DH_BOTTOM | LINE_ADDR_2000
 
 install_new_line_attribute:
-        call    probably_wait_for_a_scroll
+        call    wait_for_scroll_link_window
         lxi     h,latofs
         lda     cursposy
         add     l
@@ -3761,26 +3759,26 @@ install_new_line_attribute:
         ori     $80             ; Mark as double-width.
         mov     m,a             ; Store back in latofs[cursposy].
         call    cursposy_to_line_data
-        call    L13C3
+        call    copy_terminator_to_half_width
         pop     h               ; Parameter is at byte after call.
         mov     a,m             ; Read the parameter.
-        call    L1395
+        call    update_cursor_line_dma_attributes
         lda     cursposx_max
         lxi     h,cursposx
         ora     a               ; carry: 0
         rar                     ; 9-bit rotate right through carry
         cmp     m
-        jnc     redraw_cursor2  ; Jump if cursposx <= cursposx_max/2
+        jnc     invalidate_and_redraw_cursor  ; Jump if cursposx <= cursposx_max/2
         lxi     h,cursor_code   ; Redirect old-cursor restoration away from the shortened line.
         shld    screen_ram_cursor_pos
-        jmp     redraw_cursor2  ; Return address already popped.
+        jmp     invalidate_and_redraw_cursor  ; Return address already popped.
 
 cs_request_terminal_parameters:
         lda     cs_parameter_array
         cpi     $02
         rnc                     ; Return if 2 <= parameter
         sta     terminal_parameters_request_type        ; Store request type.
-L12E8:
+queue_terminal_parameters_report:
         lxi     h,future_tx
         mov     a,m
         ori     FUTURE_TX_REQUEST_TERMINAL_PARAMETERS
@@ -3799,31 +3797,31 @@ respond_with_the_terminal_parameters:
         ori     $18
         add     a
         inr     a
-        jp      L1310
+        jp      append_terminal_parity_field
         rar
         rlc
         ori     $04
         ani     $7f
 
-L1310:
+append_terminal_parity_field:
         call    put_char_and_semicolon
         mvi     b,$31
         pop     psw
         ani     SWITCHPACK4_BITS
-        jnz     L131C
+        jnz     append_terminal_data_bits_field
         inr     b
 
 ; This is part of "Report Terminal Parameters"
-L131C:
+append_terminal_data_bits_field:
         mov     a,b
         call    put_char_and_semicolon
         lda     tbaud_index16           ; xspeed
         rrc
-        call    L0D7A
+        call    append_unsigned_decimal
         call    put_semicolon
         lda     rbaud_index16           ; rspeed
         rrc
-        call    L0D7A
+        call    append_unsigned_decimal
         call    put_semicolon
         mvi     a,'1'
         call    put_char_and_semicolon
@@ -3833,7 +3831,7 @@ L131C:
         rrc
         rrc
         rrc
-        call    L0D7A
+        call    append_unsigned_decimal
         mvi     m,'x' | $80
         jmp     uart_put_string
 
@@ -3844,7 +3842,7 @@ esc_single_width:
         ora     a
         rz
 
-        call    probably_wait_for_a_scroll
+        call    wait_for_scroll_link_window
         lxi     h,latofs
         lda     cursposy
         add     l
@@ -3858,14 +3856,14 @@ esc_single_width:
         mov     b,a
         call    add_a_to_hl
         xra     a
-L136B:
+clear_second_half_of_line:
         mov     m,a
         inx     h
         dcr     b
-        jnz     L136B
+        jnz     clear_second_half_of_line
         mvi     a,$f0
         sta     cursposy_prev
-        call    L1395
+        call    update_cursor_line_dma_attributes
         xra     a
         sta     cursor_is_at_double_width_line
         jmp     redraw_cursor
@@ -3892,13 +3890,13 @@ hl_dereference_pointer:
         mov     l,a     ; l := a
         ret
 
-L1395:
+update_cursor_line_dma_attributes:
         ani     $70
         mov     b,a
         lda     cursposy
         dcr     a
         lxi     h,line0ptr
-        jm      L13BD
+        jm      replace_dma_link_attributes
         call    logical_line_to_physical_line
         mov     d,a
         ani     $7f
@@ -3912,17 +3910,17 @@ L1395:
         dcr     d
         mvi     d,$00
         dad     d
-        cm      L13BD
+        cm      replace_dma_link_attributes
         dad     d
 
-L13BD:
+replace_dma_link_attributes:
         mov     a,m
         ani     $8f
         ora     b
         mov     m,a
         ret
 
-L13C3:
+copy_terminator_to_half_width:
         lda     number_of_columns
         rrc
         mov     d,h
@@ -3932,13 +3930,13 @@ L13C3:
         call    add_number_of_columns_to_hl
         mvi     b,$03
 
-L13D2:
+copy_line_terminator_byte:
         mov     a,m
         stax    d
         inx     d
         inx     h
         dcr     b
-        jnz     L13D2
+        jnz     copy_line_terminator_byte
         ret
 
 add_number_of_columns_to_hl:
@@ -3969,14 +3967,14 @@ cs_reset_mode:
 cs_set_mode:
         mvi     c,$ff
 cs_set_or_reset_mode:
-        lda     question_for_lh
+        lda     csi_private_prefix
         ora     a
-        lxi     h,jumptable_for_set_or_reset_when_question_is_0
+        lxi     h,ansi_mode_handlers
         jz      .have_a_table_for_set_or_reset
 
         cpi     '?'
         rnz                     ; If question is not '?' then return.
-        lxi     h,jumptable_for_set_or_reset_when_question_is_question
+        lxi     h,dec_private_mode_handlers
 
 .have_a_table_for_set_or_reset:
         mov     a,b             ; b:  decoded decimal string.
@@ -3986,7 +3984,7 @@ cs_set_or_reset_mode:
 
 ; ANSI-Compatible Private Modes
 ; Set or reset mode. Index is decoded decimal string and not ASCII character.
-jumptable_for_set_or_reset_when_question_is_question:
+dec_private_mode_handlers:
         JUMPDEF $01, cs_set_mode_cursor_key             ; DECCKM
         JUMPDEF $02, cs_set_mode_ansi                   ; DECANM
         JUMPDEF $03, cs_set_mode_column                 ; DECCOLM
@@ -3999,7 +3997,7 @@ jumptable_for_set_or_reset_when_question_is_question:
         db      0
 
 ; ANSI-Specified Modes
-jumptable_for_set_or_reset_when_question_is_0:
+ansi_mode_handlers:
         JUMPDEF $14, cs_set_mode_line_feed_new_line     ; LNM
         db      0
 
@@ -4012,7 +4010,7 @@ cs_set_mode_ansi:
         call    set_or_reset_bits
         dw      switchpack2
         db      SWITCHPACK2_ANSI
-        jmp     L0BF2
+        jmp     reset_character_set_selection
 
 cs_set_mode_line_feed_new_line:
         call    set_or_reset_bits
@@ -4036,7 +4034,7 @@ cs_set_mode_screen:
         call    set_or_reset_bits
         dw      switchpack1
         db      SWITCHPACK1_SCREEN
-        jmp     L036B
+        jmp     apply_dc012_display_attributes
 
 cs_set_mode_column:
         lxi     h,setup_132columns
@@ -4085,11 +4083,11 @@ set_or_reset_bits:
         xchg
         pchl                    ; Return
 
-something_with_uart_and_keyboard:
+service_keyboard_and_uart_tx:
         call    keyboard_rx_check
         ani     $10
         cz      keyboard_enter
-        jmp     handle_some_uart
+        jmp     service_uart_tx
 
 keyboard_rx_check:
         in      IN_FLAG_BUFFER
@@ -4115,14 +4113,14 @@ keyboard_rx_check:
         ora     m
         mvi     m,0
         out     OUT_KEYBOARD_UART_DATA_INPUT
-        lxi     h,L2074
+        lxi     h,keyboard_uart_write_count
         inr     m
-        lda     L2077
+        lda     cursor_blink_inhibit
         ora     a
         rnz
 
-        lda     poll_scroll_pend1
-        lxi     h,poll_scroll_pend0
+        lda     smooth_scroll_active
+        lxi     h,smooth_scroll_request
         ora     m
         rnz
 
@@ -4176,7 +4174,7 @@ erase_from_beginning_of_line_to_cursor:
         mov     b,a
         inr     b
         lhld    screen_ram_beginning_of_line
-        jmp     L1529
+        jmp     erase_screen_cells
 
 erase_from_cursor_to_eol:
         lda     cursposx
@@ -4190,7 +4188,7 @@ erase_from_cursor_to_eol:
         sub     b
         mov     b,a             ; b := ncolumns - cursposx
         lhld    screen_ram_cursor_pos           ; hl: screen RAM
-L1529:
+erase_screen_cells:
         mov     a,h
         adi     $10
         mov     d,a
@@ -4213,16 +4211,16 @@ L1529:
 cs_erase_in_display:
         mov     a,b
         ora     a
-        jz      L156A
+        jz      erase_display_from_cursor
         dcr     a
-        jz      L1555
+        jz      erase_display_through_cursor
         dcr     a
         rnz
-        call    L1555
-        call    L156A
+        call    erase_display_through_cursor
+        call    erase_display_from_cursor
         jmp     esc_single_width
 
-L1555:
+erase_display_through_cursor:
         lxi     h,cursposy
         mov     a,m
         push    psw
@@ -4230,13 +4228,13 @@ L1555:
         xra     a
         mov     m,a
         mvi     c,$ff
-        call    L1586
+        call    erase_full_display_lines
         pop     psw
         mov     m,a
         call    update_cursor_variables
         jmp     erase_from_beginning_of_line_to_cursor
 
-L156A:
+erase_display_from_cursor:
         lda     cursposx
         ora     a
         cz      esc_single_width
@@ -4248,12 +4246,12 @@ L156A:
         mvi     a,$17
         sub     c
         mov     b,a
-        call    L1586
+        call    erase_full_display_lines
         pop     psw
         mov     m,a
         jmp     update_cursor_variables
 
-L1586:
+erase_full_display_lines:
         dcr     b
         rm
         inr     c
@@ -4264,14 +4262,14 @@ L1586:
         ani     $7f
         mov     m,a
         mvi     a,$70
-        call    L1395
+        call    update_cursor_line_dma_attributes
         call    update_cursor_variables
         lda     number_of_columns
         mov     b,a
-        call    L1529
+        call    erase_screen_cells
         pop     h
         pop     b
-        jmp     L1586
+        jmp     erase_full_display_lines
 
 ; From EK-VT100-TM-003, Section 4.7.6:
 ;   "A control sequence defines the region by specifying the line
@@ -4377,7 +4375,7 @@ cs_set_top_and_bottom_margins:
         inx     h
         mov     h,m
         mov     l,a
-        call    L13C3
+        call    copy_terminator_to_half_width
         pop     h
 .1:
         inx     h               ; Next latofs
@@ -4520,7 +4518,7 @@ parse_csi:
         dcr     c
         jnz     .loop
 
-        lxi     h,question_for_lh       ; Clear.
+        lxi     h,csi_private_prefix
         mvi     m,$00
         mov     a,b
         ; If parameter is any of < = > ? then return.
@@ -4621,21 +4619,21 @@ parse_csi_wait_for_final_character:
 save_setup_features:
         mvi     d,$00
         mvi     b,$01
-        jmp     L1762
+        jmp     transfer_setup_nvr_block
 
 ; "Recalling SET-UP Features"
 recall_setup_features:
-        call    L02C0
+        call    initialize_display_ram
         mvi     b,$0a
         mvi     d,$01
 
 ; NVR words 0..49 mirror the SET-UP RAM block: 22 answerback bytes,
 ; 17 tab bytes and 11 feature/baud bytes. Word 50 is the checksum.
 ; Seed it with 1, then rotate left and XOR each byte read back.
-L1762:
+transfer_setup_nvr_block:
         push    b
         push    d
-        call    L17BE
+        call    show_nvr_wait_line
         pop     d
         di
         lxi     h,answerback_message
@@ -4643,42 +4641,42 @@ L1762:
         mvi     c,$01
         xra     a
 
-L1771:
-        sta     setup_checksum_for_nvr
+transfer_setup_nvr_word:
+        sta     nvr_setup_word_index
         mov     a,c
-        sta     setup_parity
+        sta     nvr_running_checksum
         push    d
         push    h
         mov     a,d
         ora     a
         mov     a,m
         sta     nvr_read_decoded
-        cz      nvr_something1
-        call    nvr_something_read
+        cz      nvr_write_setup_word
+        call    nvr_read_setup_word
         pop     h
         pop     d
         lda     nvr_read_decoded
         dcr     e
-        jz      L179E
+        jz      verify_setup_nvr_checksum
         mov     m,a
-        lda     setup_parity
+        lda     nvr_running_checksum
         rlc
         xra     m
         mov     c,a
         inx     h
-        lda     setup_checksum_for_nvr
+        lda     nvr_setup_word_index
         inr     a
-        jmp     L1771
+        jmp     transfer_setup_nvr_word
 
-L179E:
+verify_setup_nvr_checksum:
         cmp     m               ; On the final word, compare to the running checksum.
         pop     b
         mvi     c,$00
-        jz      L17AC
+        jz      finish_setup_nvr_transfer
         dcr     b
-        jnz     L1762
+        jnz     transfer_setup_nvr_block
         call    initialize_setup_area
-L17AC:
+finish_setup_nvr_transfer:
         mov     a,c
         ora     a
         push    psw
@@ -4692,7 +4690,7 @@ L17AC:
         ret
 
 ; Temporarily replace the DMA list with the "Wait" line and a blank loop.
-L17BE:
+show_nvr_wait_line:
         lxi     d,text_wait
         mvi     b,$07
         lxi     h,screen_buffer_b
@@ -4770,7 +4768,7 @@ cs_cursor_left_or_right:
 ; h:  RAM variable
 cs_cursor_any_direction:
         mov     d,a
-        lda     question_for_lh
+        lda     csi_private_prefix
         ora     a
         jnz     set_parser_state_to_idle_and_return
         lda     cs_parameter_array
@@ -4803,84 +4801,84 @@ cs_cursor_position:
         lxi     h,cs_parameter_array
         mov     a,m
         ora     a
-        jz      L1860
+        jz      select_cursor_row_origin
         dcr     a
 
-L1860:
+select_cursor_row_origin:
         mov     b,a
         mov     a,c
         ora     a
-        jz      L1869
+        jz      add_cursor_row_origin
         lda     scroll_region_top
 
-L1869:
+add_cursor_row_origin:
         add     b
         mov     b,a
         mov     a,c
         ora     a
         lda     scroll_region_bottom
-        jnz     L1879
+        jnz     clamp_cursor_row
         mov     c,b
         call    get_lines_and_columns
         mov     a,b
         mov     b,c
 
-L1879:
+clamp_cursor_row:
         cmp     b
-        jc      L187E
+        jc      store_cursor_row
         mov     a,b
 
-L187E:
+store_cursor_row:
         sta     cursposy
         inx     h
         mov     a,m
         ora     a
-        jz      L1888
+        jz      select_cursor_column_limit
         dcr     a
 
-L1888:
+select_cursor_column_limit:
         mov     b,a
         mov     a,c
         ora     a
-        jnz     L1895
+        jnz     load_relative_cursor_column_limit
         lda     number_of_columns
         dcr     a
-        jmp     L1898
+        jmp     clamp_cursor_column
 
-L1895:
+load_relative_cursor_column_limit:
         lda     cursposx_max
 
-L1898:
+clamp_cursor_column:
         cmp     b
-        jc      L189D
+        jc      store_cursor_column
         mov     a,b
 
-L189D:
+store_cursor_column:
         sta     cursposx
         jmp     redraw_cursor
 
 ; Select the current decimal NVR word, read its 14 bits, and return
 ; the decoded value in nvr_read_decoded.
-nvr_something_read:
+nvr_read_setup_word:
         mvi     c,FLAG_BUFFER_NVR_CLOCK_H
-        call    nvr_set_address_for_setup_checksum
-        call    L18C1
-        jmp     nvr_something_end
+        call    nvr_select_setup_word
+        call    nvr_read_selected_word
+        jmp     nvr_finish_setup_access
 
 ; Erase the addressed word, shift in the replacement byte, then write.
-nvr_something1:
+nvr_write_setup_word:
         mvi     c,FLAG_BUFFER_NVR_CLOCK_H
-        call    nvr_set_address_for_setup_checksum
+        call    nvr_select_setup_word
         call    nvr_erase_command
-        call    L1977
+        call    nvr_shift_in_setup_word
         call    nvr_do_the_write
 
-nvr_something_end:
+nvr_finish_setup_access:
         mvi     a,NVR_LATCH_nSPDS | NVR_LATCH_BIT4
         out     OUT_NVR_LATCH
         ret
 
-L18C1:
+nvr_read_selected_word:
 .while_nvr_clock_is_low
         in      IN_FLAG_BUFFER
         ana     c
@@ -4957,8 +4955,8 @@ L18C1:
         shld    nvr_read_decoded           ; Store as 16-bit word.
         ret
 
-nvr_set_address_for_setup_checksum:
-        lda     setup_checksum_for_nvr
+nvr_select_setup_word:
+        lda     nvr_setup_word_index
 ; Encode the decimal address as two ten-bit groups (units then tens).
 ; Each group has exactly one zero, at the position of its digit.
 nvr_set_address:
@@ -5014,40 +5012,40 @@ nvr_set_address:
         inx     h               ; Address next command.
         jmp     .loop_while_nvr_clock_is_low
 
-L1977:
+nvr_shift_in_setup_word:
         lhld    nvr_read_decoded
         dad     h
         dad     h
         lxi     d,nvr_buffer
         mvi     b,$0e
 
-L1981:
+nvr_encode_setup_data_bit:
         mvi     a,$20
         dad     h
         ral
         stax    d
         inx     d
         dcr     b
-        jnz     L1981
+        jnz     nvr_encode_setup_data_bit
         mvi     a,$2f
         stax    d
         lxi     h,nvr_buffer
         mvi     b,$0f
 
-L1993:
+nvr_wait_for_data_clock_high:
         in      IN_FLAG_BUFFER
         ana     c
-        jz      L1993
+        jz      nvr_wait_for_data_clock_high
 
-L1999:
+nvr_wait_for_data_clock_low:
         in      IN_FLAG_BUFFER
         ana     c
-        jnz     L1999
+        jnz     nvr_wait_for_data_clock_low
         mov     a,m
         out     OUT_NVR_LATCH
         inx     h
         dcr     b
-        jnz     L1993
+        jnz     nvr_wait_for_data_clock_high
         ret
 
 nvr_erase_command:
@@ -5131,18 +5129,18 @@ parse_setup:
 ; The keyboard path only posts the toggle; the main loop performs it.
 handle_key_setup:
         sta     setup_pend
-        jmp     L0812
+        jmp     finish_keyboard_item
 
 setup_begin:
         lda     is_in_setup
         xri     $ff
         sta     is_in_setup
-        jz      L1A61
+        jz      setup_restore_user_screen
 
 ; Wait for scrolling, switch the parser to SET-UP, and drop pending
 ; output. The two zero-word stores also clear keyboard lock and the
 ; transmit continuation flag.
-L1A2B:
+setup_install_parser:
         mvi     c,$80
         call    wait_for_the_current_scroll_to_end
         lhld    parser_state
@@ -5152,7 +5150,7 @@ L1A2B:
         lxi     h,0
         shld    tx_fifo_count   ; Clear.
         shld    future_tx       ; Clear.
-L1A45:
+setup_save_state_and_show_banner:
         ; Save stuff so we can go back to the user at setup exit.
         lhld    line0ptr
         shld    setup_saved_line0ptr
@@ -5167,7 +5165,7 @@ L1A45:
 
 ; Restore the normal parser, cursor column, and display chain.
 ; Also release any stale receive pause or host XOFF state.
-L1A61:
+setup_restore_user_screen:
         lhld    setup_backup_of_parser_state
         shld    parser_state
         call    setup_get_screenbuf_a
@@ -5175,11 +5173,11 @@ L1A61:
         dad     d
         lda     number_of_columns
 
-L1A71:
+setup_clear_overlay_attribute_byte:
         mvi     m,$ff
         inx     h
         dcr     a
-        jnz     L1A71
+        jnz     setup_clear_overlay_attribute_byte
         lxi     h,setup_saved_curspos
         mov     a,m
         sta     cursposx
@@ -5197,25 +5195,25 @@ L1A71:
         jz      .ret            ; Jump if STP is not installed.
         lda     terminal_parameters_request_type
         ora     a
-        cz      L12E8
+        cz      queue_terminal_parameters_report
 .ret:
         ret
 
 ; One entry for each SETUP key 0..9
 table_for_setup:
-        dw      setup_func_0
-        dw      setup_func_1
-        dw      setup_func_2
-        dw      setup_func_3
-        dw      setup_func_4
-        dw      setup_func_5
-        dw      setup_func_6
-        dw      setup_func_7
-        dw      setup_func_8
-        dw      setup_func_9
+        dw      setup_reset_terminal
+        dw      setup_no_action
+        dw      setup_toggle_tab_stop
+        dw      setup_clear_all_tabs
+        dw      setup_toggle_online_local
+        dw      setup_toggle_page
+        dw      setup_toggle_feature_bit
+        dw      setup_cycle_transmit_baud
+        dw      setup_cycle_receive_baud
+        dw      setup_toggle_columns
 
 ; "80/132 COLUMNS"
-setup_func_9:
+setup_toggle_columns:
         call    setup_cont_if_cant_toggle
         xra     a               ; a := 0
         sta     cursposy_prev
@@ -5223,17 +5221,17 @@ setup_func_9:
         lda     setup_132columns
         ora     a
         push    psw
-        cz      L0B77           ; It was 80 columns.
+        cz      initialize_132_column_screen           ; It was 80 columns.
         pop     psw
-        cnz     L0B63           ; It was 132 columns.
-        jmp     L1A45
+        cnz     initialize_80_column_screen           ; It was 132 columns.
+        jmp     setup_save_state_and_show_banner
 
 ; "RESET"
-setup_func_0:
+setup_reset_terminal:
         rst     0
 
 ; "SET/CLEAR TAB"
-setup_func_2:
+setup_toggle_tab_stop:
         call    setup_cont_if_cant_toggle
         lda     cursposx
         ora     a
@@ -5244,26 +5242,26 @@ setup_func_2:
         call    get_tab_for_active_position
         ana     m
         mvi     b,$54
-        jnz     L1AE8
+        jnz     setup_update_tab_marker
 
-L1AE6:
+setup_blank_tab_marker:
         mvi     b,$00
 
-L1AE8:
+setup_update_tab_marker:
         mov     a,b
         sta     cursor_code
         lda     cursposx
-        jmp     L1EEA
+        jmp     setup_write_tab_line_cell
 
 ; "CLEAR ALL TABS"
-setup_func_3:
+setup_clear_all_tabs:
         call    setup_cont_if_cant_toggle
-        call    L0DEC
-        call    L1CCD
-        jmp     L1AE6
+        call    clear_all_tab_stops
+        call    setup_clear_tab_line
+        jmp     setup_blank_tab_marker
 
 ; "LINE/LOCAL"
-setup_func_4:
+setup_toggle_online_local:
         lxi     h,online_flags  ; Toggle the On-Line/Local state.
         mov     a,m
         xri     ONLINE_FLAGS_LOCAL
@@ -5271,24 +5269,24 @@ setup_func_4:
         xra     a
         sta     keyboard_is_locked           ; Clear variable.
 
-setup_func_1:
+setup_no_action:
         ret
 
 ; "SETUP A/B"
-setup_func_5:
+setup_toggle_page:
         call    cc_cr
-        lxi     h,L225A
-        mov     a,m             ; L225A ^= 3
+        lxi     h,setup_banner_top_mode_letter
+        mov     a,m
         xri     $03
         mov     m,a
-        sta     L2265
+        sta     setup_banner_bottom_mode_letter
         ani     $01
         sta     setup_can_toggle
-        jz      L1CD3
-        jmp     L1C35
+        jz      setup_render_feature_line
+        jmp     setup_render_column_ruler
 
 ; "TOGGLE 1/0"
-setup_func_6:
+setup_toggle_feature_bit:
         call    setup_cont_if_can_toggle
         lxi     h,switchpack1
         lda     cursposx        ; Get cursor position.
@@ -5304,14 +5302,14 @@ setup_func_6:
         xra     m
         mov     m,a
         call    configure_the_pusart
-        jmp     L1CD3
+        jmp     setup_render_feature_line
 
 ; "TRANSMIT SPEED"
-setup_func_7:
+setup_cycle_transmit_baud:
         dcx     d
 
 ; "RECEIVE SPEED"
-setup_func_8:
+setup_cycle_receive_baud:
         xchg                    ; Swap hl and de.
         call    setup_cont_if_can_toggle
         sta     cursposx         ; Store 0.
@@ -5319,7 +5317,7 @@ setup_func_8:
         adi     $10
         mov     m,a
         call    configure_the_pusart
-        jmp     L1CD3
+        jmp     setup_render_feature_line
 
 ; Page gates for the digit handlers. setup_can_toggle is 1 on page A
 ; (tabs and columns) and 0 on page B (features and baud rates).
@@ -5353,8 +5351,8 @@ setup_check_r:
         jnz     setup_check_a
         call    recall_setup_features
         ei
-        call    L03A2
-        call    L1A2B
+        call    initialize_display_and_serial
+        call    setup_install_parser
 
 setup_saved_or_recalled:
         ei
@@ -5389,7 +5387,7 @@ setup_check_a:
         ret
 
 setup_finish:
-        call    L0394
+        call    apply_online_modem_outputs
         lxi     h,parse_setup
         shld    parser_state
         ret
@@ -5407,9 +5405,9 @@ add_dh_top_to_eol_byte1:
         mov     h,a             ; Put back in the hl pair.
         ret
 
-L1BCA:
+setup_draw_tab_markers:
         call    setup_get_screenbuf_a
-        call    L0FC8
+        call    clear_screen_line
         push    h
         mvi     m,$7f
         inx     h
@@ -5427,17 +5425,17 @@ L1BCA:
         mov     e,a
         mvi     b,$54
 
-L1BE8:
+setup_check_tab_marker:
         mov     a,e
         call    get_tab_for_position_in_a_and_c
         ana     m
-        jz      L1BF4
+        jz      setup_advance_tab_marker
         mov     a,e
-        call    L1EEA
+        call    setup_write_tab_line_cell
 
-L1BF4:
+setup_advance_tab_marker:
         dcr     e
-        jnz     L1BE8
+        jnz     setup_check_tab_marker
         ret
 
 ; The setup screen looks like this:
@@ -5489,34 +5487,34 @@ setup_print_banner:
         mov     a,l
         stax    d
 
-L1C35:
+setup_render_column_ruler:
         call    setup_get_screenbuf_b
         lda     number_of_columns
         mov     b,a
         mvi     a,$31
 
-L1C3E:
+setup_write_ruler_digit:
         mov     m,a
         inx     h
         mov     c,a
         ani     $0f
         mov     a,c
-        jnz     L1C49
+        jnz     setup_increment_ruler_digit
         xri     $80
 
-L1C49:
+setup_increment_ruler_digit:
         inr     a
         daa
-        jnc     L1C50
+        jnc     setup_format_ruler_digit
         ori     $80
 
-L1C50:
+setup_format_ruler_digit:
         ani     $8f
         ori     $30
         dcr     b
-        jnz     L1C3E
-        call    print_some_termination
-        call    L1BCA
+        jnz     setup_write_ruler_digit
+        call    setup_terminate_line_with_self_link
+        call    setup_draw_tab_markers
         mvi     a,$01
 
 finalize_setup_prints:
@@ -5540,20 +5538,20 @@ setup_print_bline:
         dad     d
         pop     d
 
-L1C77:
+setup_copy_banner_character:
         push    psw             ; Save character attributes.
         ldax    b               ; Read one character of source text.
         ora     a
-        jz      L1C86           ; Reached end of string.
+        jz      setup_finish_banner_text           ; Reached end of string.
         stax    d               ; Write the character to screen buffer.
         pop     psw             ; Restore character attributes.
         mov     m,a             ; Write character attributes to attribute RAM.
         inx     h
         inx     d
         inx     b
-        jmp     L1C77
+        jmp     setup_copy_banner_character
 
-L1C86:
+setup_finish_banner_text:
         pop     psw             ; Do a final restore to get stack in sync.
         ret
 
@@ -5592,10 +5590,9 @@ setup_install_eol_loop:
 
 ; hl: destination character buffer
 ; NOTE: 3 bytes are written, but hl is incremented 2 bytes
-print_some_termination:
-        mvi     m,$7f           ; Install string termination marker.
-        ; Store something about the character buffer address in following two
-        ; bytes.
+setup_terminate_line_with_self_link:
+        mvi     m,$7f           ; Install the DMA terminator.
+        ; The link points back to the terminator itself.
         mov     d,h             ; de := hl
         mov     e,l
         inx     h               ; h++
@@ -5613,18 +5610,18 @@ setup_text:
 exit_text:
         db      'TO EXIT PRESS "SET-UP"', 0
 
-L1CCD:
+setup_clear_tab_line:
         call    setup_get_screenbuf_a
-        jmp     L0FC8
+        jmp     clear_screen_line
 
 ; Build the SET-UP B feature line: four bits per numbered group,
 ; plus a fifth group when the STP option is present, then TX/RX rates.
-L1CD3:
-        call    L1CCD
+setup_render_feature_line:
+        call    setup_clear_tab_line
         call    setup_get_screenbuf_b
         push    h
         mvi     a,$4e
-        call    L0FCB
+        call    clear_screen_line_cells
         pop     h
         push    h
         inx     h
@@ -5634,44 +5631,44 @@ L1CD3:
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_OPTION_PRESENT_H
         push    psw
-        jz      L1CF0           ; Jump if STP is not installed.
+        jz      setup_begin_feature_group           ; Jump if STP is not installed.
         inr     b
 
-L1CF0:
+setup_begin_feature_group:
         mvi     c,$04
 
-L1CF2:
-        call    L1DCC
+setup_write_feature_bit:
+        call    setup_read_feature_bit
         ori     $b0
         mov     m,a
         inr     e
         inx     h
         dcr     c
-        jnz     L1CF2
+        jnz     setup_write_feature_bit
         mvi     c,$04
 
-L1D00:
+setup_write_feature_group_gap:
         mvi     m,$00
         inr     e
         inx     h
         dcr     c
-        jnz     L1D00
+        jnz     setup_write_feature_group_gap
         dcr     b
-        jnz     L1CF0
+        jnz     setup_begin_feature_group
         mvi     c,$04
         pop     psw
         push    psw
-        jnz     clear_some_text_buffer
+        jnz     setup_clear_gap_before_baud_rates
 
         mov     a,c             ; c := c + 8
         adi     $08
         mov     c,a
 
-clear_some_text_buffer:
+setup_clear_gap_before_baud_rates:
         mvi     m,$00
         inx     h
         dcr     c
-        jnz     clear_some_text_buffer
+        jnz     setup_clear_gap_before_baud_rates
 
         lxi     d,tbaud_text
         lda     tbaud_index16           ; BAUD index * 16
@@ -5681,13 +5678,13 @@ clear_some_text_buffer:
         lda     rbaud_index16           ; BAUD index * 16
         call    print_baud
 
-        call    print_some_termination
+        call    setup_terminate_line_with_self_link
 
         ; Write '1', '2', '3', '4' and maybe '5' to character buffer.
         lxi     d,8
         mvi     c,4
         pop     psw
-        jz      L1D3D
+        jz      setup_begin_feature_group_labels
 
         ; Also print '5', because
         ;   "VT100 terminal with VT1XX-AC printer port."
@@ -5695,16 +5692,16 @@ clear_some_text_buffer:
         ;   on the terminal controller board."
         inr     c
 
-L1D3D:
+setup_begin_feature_group_labels:
         mvi     a,$31           ; ASCII '1'
-        pop     h               ; Another position character buffer.
+        pop     h               ; Restore the start of the feature line.
 
-after_baud_print_fill_with_31:
+setup_write_feature_group_label:
         mov     m,a             ; Write '1'..'5'
         inr     a               ; Next digit.
         dad     d               ; Next character buffer address. hl := hl + 8
         dcr     c               ; c--
-        jnz     after_baud_print_fill_with_31   ; End after '4' or '5'.
+        jnz     setup_write_feature_group_label
         xra     a               ; a := 0
         jmp     finalize_setup_prints
 
@@ -5763,7 +5760,7 @@ baud_text:
         db      ' 9600'
         db      '19200'
 
-L1DCC:
+setup_read_feature_bit:
         push    h
         lxi     h,switchpack1
         mov     d,e
@@ -5777,7 +5774,7 @@ L1DCC:
 
 configure_the_pusart:
         ; Calculate a new value for OUT_BAUD_RATE_GENERATOR as
-        ; baud_rage_tenerator := tbaud_index16 | rbaud_index16>>4.
+        ; baud_rate_generator_byte := tbaud_index16 | rbaud_index16>>4.
         lda     rbaud_index16
         ani     $f0
         rrc
@@ -5788,7 +5785,7 @@ configure_the_pusart:
         lda     tbaud_index16
         ani     $f0
         ora     b
-        sta     baud_rage_tenerator
+        sta     baud_rate_generator_byte
         ani     $f0             ; Keep TX baud
         cpi     $20             ; Compare for 110 BAUD
         lda     mode_byte_for_pusart
@@ -5809,7 +5806,7 @@ configure_the_pusart:
         ori     SWITCHPACK2_AUTO_XON_XOFF
         mov     m,a
         mvi     a,$6e
-        jmp     L1E31
+        jmp     store_pusart_mode_and_select_vfreq
 .no_stp:
         lda     switchpack4
         ani     SWITCHPACK4_PARITY_SENSE | SWITCHPACK4_PARITY
@@ -5825,21 +5822,21 @@ configure_the_pusart:
         lda     mode_byte_for_pusart
         ani     $c3
         ora     b
-L1E31:
+store_pusart_mode_and_select_vfreq:
         sta     mode_byte_for_pusart
         lda     switchpack4
         ani     SWITCHPACK4_POWER
-        jz      L1E3E
+        jz      store_dc011_frequency_command
         mvi     a,DC011_SET_50_HERTZ_MODE-DC011_SET_60_HERTZ_MODE
-L1E3E:
+store_dc011_frequency_command:
         adi     DC011_SET_60_HERTZ_MODE
         sta     dc011_freq_command
         lda     switchpack1
         ani     SWITCHPACK1_CURSOR
-        jz      L1E4D
+        jz      apply_terminal_settings
         mvi     a,$01
-L1E4D:
-        call    L1E6E
+apply_terminal_settings:
+        call    configure_cursor_attributes
         call    write_pusart_registers
         lda     cursposx
         cpi     21
@@ -5847,20 +5844,20 @@ L1E4D:
         cpi     29
         cz      reconfigure_display
         cpi     12
-        cz      L0BF2
+        cz      reset_character_set_selection
         cpi     18
-        cz      L0BF2
+        cz      reset_character_set_selection
         call    redraw_cursor
         ret
 
-L1E6E:
+configure_cursor_attributes:
         ora     a
-        jz      L1E79
+        jz      configure_block_cursor_attributes
         sta     screen_attr_underline
         xra     a
-        jmp     L1E94
+        jmp     apply_base_cursor_attributes
 
-L1E79:
+configure_block_cursor_attributes:
         in      IN_FLAG_BUFFER
         ani     FLAG_BUFFER_ADVANCED_VIDEO_L
         jnz     .no_avo                 ; Jump if AVO is not installed.
@@ -5869,16 +5866,16 @@ L1E79:
         sta     screen_attr_underline
         mvi     a,$02
         sta     cursor_attribute_avo
-        jmp     L036B
+        jmp     apply_dc012_display_attributes
 
 .no_avo:
         xra     a
         sta     screen_attr_underline
-L1E94:
+apply_base_cursor_attributes:
         sta     cursor_attribute_avo
         mvi     a,BASE_ATTRIBUTE_MASK
         sta     cursor_attribute_base
-        jmp     L036B
+        jmp     apply_dc012_display_attributes
 
 ; The first character chooses the delimiter. It is not part of the
 ; transmitted text. Stop at that delimiter or after 20 data bytes.
@@ -5913,7 +5910,7 @@ parse_answerback2:
 
 .the_end:
         mov     m,c
-        call    L1CCD
+        call    setup_clear_tab_line
         call    cc_cr
         jmp     setup_finish
 
@@ -5929,17 +5926,17 @@ display_character_or_diamond:
         pop     psw
         ret
 
-L1EEA:
+setup_write_tab_line_cell:
         push    h
         lxi     h,screen_buffer_a_ptr
         mov     c,a
         lda     setup_132columns
         ora     a
-        jnz     L1EFC
+        jnz     setup_locate_tab_line_cell
         mov     a,c
         cpi     $50
-        jp      L1F0F
-L1EFC:
+        jp      setup_return_from_tab_line_write
+setup_locate_tab_line_cell:
         mov     a,m
         inx     h
         mov     h,m
@@ -5951,12 +5948,12 @@ L1EFC:
         mov     a,c
         add     l
         mov     l,a
-        jnc     L1F0D
+        jnc     setup_store_tab_line_cell
         inr     h
-L1F0D:
+setup_store_tab_line_cell:
         mov     m,b
         mov     a,b
-L1F0F:
+setup_return_from_tab_line_write:
         pop     h
         ret
 
@@ -5968,12 +5965,12 @@ data_loopback_test:
         xra     a
         sta     online_flags        ; Store 0 which means online.
         mvi     b,$00
-L1F18:
+set_serial_loopback_baud:
         mov     a,b
-        sta     baud_rage_tenerator
+        sta     baud_rate_generator_byte
         out     OUT_BAUD_RATE_GENERATOR
         mvi     c,$01
-L1F20:
+send_serial_loopback_pattern:
         mov     a,c
         out     OUT_PUSART_DATA
         lxi     h,$c000          ; Allow $4000 receive polls before timing out.
@@ -5983,15 +5980,15 @@ L1F20:
         call    silo_getc
         pop     h
         pop     b
-        jnz     do_next_baud
+        jnz     check_serial_loopback_byte
         inx     h
         mov     a,h
         ora     l
         jnz     .loop_getc      ; Jump if hl /= $0000
-L1F36:
+loopback_test_failed:
         mvi     a,PUSART_COMMAND_RxEN | PUSART_COMMAND_TxEN
         out     OUT_PUSART_COMMAND
-        lda     baud_rage_tenerator
+        lda     baud_rate_generator_byte
         out     OUT_BAUD_RATE_GENERATOR
         mvi     a,ONLINE_FLAGS_LOCAL | $05 ; Go local; low bits are keyboard LED bits.
         sta     online_flags
@@ -6000,37 +5997,37 @@ L1F36:
         pop     d
         ret
 
-do_next_baud:
+check_serial_loopback_byte:
         ani     $7f
         cmp     c
-        jnz     L1F36
+        jnz     loopback_test_failed
         mov     a,c
         rlc
         cpi     $80
         mov     c,a
-        jnz     L1F20
+        jnz     send_serial_loopback_pattern
         mov     a,b
         adi     $11
         mov     b,a
         cpi     $10             ; $FF + $11 wraps to $10: all 16 rates tested.
-        jnz     L1F18
+        jnz     set_serial_loopback_baud
         xra     a
         pop     d
         ret
 
 ; External modem loopback: drive output patterns 7 down to 1 and
 ; require the returned input pattern to match. Carry reports failure.
-L1F62:
+modem_loopback_test:
         push    d
         mvi     d,$07
-L1F65:
+test_modem_loopback_pattern:
         mov     a,d
-        call    L1F7B
-        call    test_involving_modem_signals
+        call    write_modem_outputs
+        call    read_modem_loopback_inputs
         cmp     d
-        jnz     L1F36
+        jnz     loopback_test_failed
         dcr     d
-        jnz     L1F65
+        jnz     test_modem_loopback_pattern
         mvi     a,PUSART_COMMAND_RxEN | PUSART_COMMAND_TxEN
         out     OUT_PUSART_COMMAND
         xra     a
@@ -6039,7 +6036,7 @@ L1F65:
 
 ; A bits 0..2 drive RTS, the speed-select latch, and DTR, respectively.
 ; This is shared by the modem test and the ordinary online/local path.
-L1F7B:
+write_modem_outputs:
         mov     b,a
         ani     $02
         rrc
@@ -6068,26 +6065,26 @@ L1F7B:
 
 ; Decode the modem loopback result in A. Return $FF if the paired
 ; CTS/CD inputs disagree, or if inverted RI does not match DSR.
-test_involving_modem_signals:
+read_modem_loopback_inputs:
         in      IN_MODEM_BUFFER
         mov     b,a
         mvi     c,$01
         mov     a,b
         ani     MODEM_BUFFER_nCTS | MODEM_BUFFER_nCD
-        jz      L1FB3           ; Jump if nCTS=0 and nCD=0.
+        jz      check_loopback_speed_indicator           ; Jump if nCTS=0 and nCD=0.
         cpi     MODEM_BUFFER_nCTS | MODEM_BUFFER_nCD
         mvi     a,$ff
         rnz                     ; Return if nCTS=0 or nCD=0.
         ; nCTS=nCD=1
         mvi     c,$00
-L1FB3:
+check_loopback_speed_indicator:
         mov     a,b
         ani     MODEM_BUFFER_nSPDI
-        jz      L1FBD
+        jz      check_loopback_ring_and_dsr
         mov     a,c
         ori     $02
         mov     c,a
-L1FBD:
+check_loopback_ring_and_dsr:
         in      IN_PUSART_STATUS
         rrc
         rrc
@@ -6099,11 +6096,11 @@ L1FBD:
         rnz                             ; Return if nRI = DSR.
         mov     a,b
         ani     MODEM_BUFFER_nRI
-        jnz     L1FD4                   ; Jump if nRI = 1.
+        jnz     return_modem_loopback_pattern                   ; Jump if nRI = 1.
         mov     a,c
         ori     $04
         mov     c,a
-L1FD4:
+return_modem_loopback_pattern:
         ora     a
         mov     a,c
         ret
@@ -6139,33 +6136,33 @@ top_of_stack                    = $204E
 variables_begin                 = $204E
 screen_buffer_a_ptr             = $204E
 number_of_columns               = $2050
-poll_scroll_pend0               = $2051 ; Queued direction: +1 up, -1 down, 0 idle.
-L2052                           = $2052
-L2054                           = $2054
-L2056                           = $2056 ; Encoded spare-line link for the pending commit.
-L2058                           = $2058 ; Address of the first link to patch.
-smooth_scroll_term_a            = $205A ; Current DC012 scan-line offset.
-smooth_scroll_term_b            = $205B ; BCD step: $01 up, $99 down.
+smooth_scroll_request           = $2051 ; Queued direction: +1 up, -1 down, 0 idle.
+initial_line0_link_ptr          = $2052 ; Initialized to the address of line0ptr.
+last_visible_line_link_ptr      = $2054 ; Address of the link to the blank fill line.
+staged_scroll_first_link        = $2056 ; Encoded spare-line link for the pending commit.
+staged_scroll_first_link_addr   = $2058 ; Address of the first link to patch.
+smooth_scroll_offset            = $205A ; Current DC012 scan-line offset.
+smooth_scroll_step_bcd          = $205B ; BCD step: $01 up, $99 down.
 tx_fifo                         = $205C ; The transmit buffer is 9 bytes long.
-poll_scroll_pend1               = $2065 ; Vertical refresh is stepping a smooth scroll.
-some_key_state                  = $2067
+smooth_scroll_active            = $2065 ; Vertical refresh is stepping a smooth scroll.
+previous_untracked_keycode      = $2067
 keys_flag                       = $2068
 keys_flag_prev                  = $2069
-new_key_buffer                  = $206A ; 4 keyboard codes are buffered.
-another_key_buffer              = $206E ; 4 byte array
+keyboard_scan_key_buffer        = $206A ; Up to four keycodes from the current scan.
+held_key_buffer                 = $206E ; Up to four previously processed keys still held.
 keyboard_auto_repeat_count      = $2072
-keyboard_rx_free                = $2073
-L2074                           = $2074
-L2075                           = $2075 ; Address of the second link to patch.
-L2077                           = $2077
+keyboard_repeat_interval_count  = $2073
+keyboard_uart_write_count       = $2074 ; Incremented after a keyboard UART write.
+staged_scroll_second_link_addr  = $2075 ; Address of the second link to patch.
+cursor_blink_inhibit            = $2077 ; Nonzero skips the blink update in keyboard service.
 bell_indicator                  = $2078
 vt105_graphics_option           = $2079
-L207A                           = $207A ; Final DMA link update pending.
+scroll_links_pending            = $207A ; Staged DMA links are ready to commit.
 is_in_setup                     = $207B
 dc011_freq_command              = $207C
 esc_intermediate_character      = $207D
 ascii_jump_value_to_find        = $207E
-incremented_in_vfreq            = $207F
+vfreq_tick_count                = $207F
 silo_rx_wr                      = $20C0
 silo_rx_rd                      = $20C1
 ; index: physical line (0..24), value: address to line in screen RAM.
@@ -6184,13 +6181,13 @@ character_attribute_base        = $20FB ; BASE_ATTRIBUTE_MASK or $00
 charset_state                   = $20FC
 charset_for_g0                  = $20FD ; Map soft character set g{0,1} to
 charset_for_g1                  = $20FE ; a machine set.
-charset_for_something0          = $20FF ; Extra charset slot reached by index 2.
-charset_for_something1          = $2100 ; Initialized with it; index 3 wraps to $2000.
+extra_charset_slot_2            = $20FF ; Extra charset slot reached by index 2.
+extra_charset_init_byte         = $2100 ; Initialized with slot 2; index 3 wraps to $2000.
 origin_mode_is_relative         = $2101
 
 ; This is the save area.
 cursposx_back                   = $2102
-L2104                           = $2104
+saved_character_attribute_avo   = $2104
 
 setup_saved_curspos             = $210D
 cursposy_prev                   = $210E
@@ -6218,10 +6215,10 @@ state_for_leds                  = $2145 ; $0f
 state_for_bell                  = $2146 ; $80
 state_for_keyclick              = $2147 ; $80
 state_for_keyboard_scan         = $2148 ; $40
-L2149                           = $2149
+unidentified_ram_word_2149      = $2149 ; Initialized to $07FF; no use identified.
 cs_parameter_index              = $214B ; 16 entries
 screen_ram_beginning_of_line    = $214E ; Address of the line of the cursor.
-some_key_code                   = $2150 ; Last processed key, used for held-key tracking and repeat.
+last_processed_keycode          = $2150 ; Used for held-key tracking and repeat.
 state_for_direct_cursor_address = $2151
 line_for_direct_cursor_address  = $2152
 ; For line of cursor, taking double width and 80/132 column mode into account.
@@ -6230,19 +6227,19 @@ margin_bell_pending             = $2154
 scroll_region_top               = $2155
 scroll_region_bottom            = $2156
 cursor_is_at_double_width_line  = $2157
-baud_rage_tenerator             = $2158
+baud_rate_generator_byte        = $2158
 cursor_attribute_base           = $2159 ; BASE_ATTRIBUTE_MASK or $00
 cursor_attribute_avo            = $215A
 screen_attr_underline           = $215B
 uart_tx_buf                     = $215C ; 21 bytes
-uart_put_string_state           = $2171
+tx_string_offset                = $2171
 future_tx                       = $2172
-something_has_higher_prio_than_future_tx        = $2173
-this_has_higher_prio_than_future_tx             = $2174
+tx_continuation_active          = $2173
+tx_continuation_handler         = $2174
 terminal_parameters_request_type                = $2176
 setup_pend                      = $2177
 application_keypad_mode         = $2178
-L2179                           = $2179 ; Encoded second link for the pending commit.
+staged_scroll_second_link       = $2179 ; Encoded second link for the pending commit.
 ; SET-UP area
 SIZEOF_ANSWERBACK_MESSAGE       = 22
 SIZEOF_TABS                     = 17
@@ -6259,20 +6256,20 @@ switchpack4                     = $21A9
 switchpack5                     = $21AA
 tbaud_index16                   = $21AB ; Transmit BAUD rate
 rbaud_index16                   = $21AC ; Receive BAUD rate
-setup_parity                    = $21AD ; Rolling checksum and final NVR word.
-setup_checksum_for_nvr          = $21AE ; Current NVR word index (0..50).
+nvr_running_checksum            = $21AD ; Rolling checksum stored in the final NVR word.
+nvr_setup_word_index            = $21AE ; Current NVR word index (0..50).
 nvr_read_decoded                = $21AF
 parse_answerback_state          = $21B4
-question_for_lh                 = $21B8
+csi_private_prefix              = $21B8 ; One of < = > ?, or zero if absent.
 ascii_jump_last_hit_value       = $21B9
 blink_curs_is_visible           = $21BA
 cursposx_prev                   = $21BB
 cursor_key_mode                 = $21BC
 device_status_malfunction       = $21BD
 setup_can_toggle                = $21BE
-L21BF                           = $21BF ; Outgoing XOFF sources: SILO (bit 0), keyboard (bit 1).
-transmitter_urgent_char0        = $21C0 ; Last requested urgent byte, retained after TX.
-transmitter_urgent_char1        = $21C1 ; Nonzero when the urgent byte is pending.
+outgoing_xoff_sources           = $21BF ; SILO (bit 0), keyboard (bit 1).
+last_requested_flow_control_byte = $21C0 ; Retained after TX.
+pending_flow_control_byte      = $21C1 ; Zero when no flow-control byte is pending.
 received_xoff                   = $21c2 ; Host XOFF gates regular PUSART output.
 clear_line_pending              = $21C3
 silo_getc_disable               = $21C4 ; Makes silo_getc return early.
@@ -6284,8 +6281,8 @@ blink_attr_reverse_field        = $21CB
 screen_buffer_b                 = $21CC
 nvr_buffer                      = $21D3
 screenbuf_setup_banner          = $2253
-L225A                           = $225A
-L2265                           = $2265
+setup_banner_top_mode_letter    = $225A
+setup_banner_bottom_mode_letter = $2265
 screen_22d0_user_lines_begin    = $22D0
 variables_end                   = $3000
 
